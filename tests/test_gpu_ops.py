@@ -264,7 +264,11 @@ class TestGPUNMF:
 
     @skipno_gpu
     def test_reconstruction(self):
-        """Reconstruction error should be less than 0.5 relative to ||V||."""
+        """Error must approach the Eckart-Young rank-k bound.
+
+        For |N(0,1)| noise of shape 50x100 the best possible rank-5 relative
+        error (truncated SVD) is ~0.532, so a fixed "< 0.5" is unattainable.
+        """
         import cupy as cp
 
         from spatialgpu.core.gpu_ops import gpu_nmf
@@ -275,11 +279,23 @@ class TestGPUNMF:
 
         W, H = gpu_nmf(V, n_components=5, seed=42, max_iter=500)
 
-        reconstruction = cp.asnumpy(W @ H)
-        err = np.linalg.norm(V_np - reconstruction)
-        rel_err = err / np.linalg.norm(V_np)
+        rel_err = np.linalg.norm(V_np - cp.asnumpy(W @ H)) / np.linalg.norm(V_np)
+        s = np.linalg.svd(V_np, compute_uv=False)
+        bound = np.sqrt((s[5:] ** 2).sum()) / np.linalg.norm(V_np)
+        assert bound <= rel_err <= 1.02 * bound, (rel_err, bound)
 
-        assert rel_err < 0.5, f"Relative reconstruction error {rel_err:.4f} >= 0.5"
+    @skipno_gpu
+    def test_recovers_low_rank(self):
+        """An exactly rank-5 non-negative matrix is reconstructed closely."""
+        import cupy as cp
+
+        from spatialgpu.core.gpu_ops import gpu_nmf
+
+        rng = np.random.default_rng(0)
+        V_np = rng.random((60, 5)) @ rng.random((5, 120))
+        W, H = gpu_nmf(cp.asarray(V_np), n_components=5, seed=0, max_iter=500)
+        rel_err = np.linalg.norm(V_np - cp.asnumpy(W @ H)) / np.linalg.norm(V_np)
+        assert rel_err < 0.05, rel_err
 
     @skipno_gpu
     def test_matches_sklearn(self):
