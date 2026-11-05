@@ -188,3 +188,4 @@ INSTRUCTION.md
 /scripts/slurm_test_bulk.sh
 /scripts/slurm_test_gpu.sh
 /scripts/slurm_test_spearmanr.sh
+/logs/
