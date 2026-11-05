@@ -342,7 +342,7 @@
   <dd>Compute single-cell resolution signaling velocity arrows between specific sender and receiver cell types.</dd>
 
   <dt><code>secact_spatial_ccc(adata, cell_type_col, ...)</code></dt>
-  <dd>Compute spatial cell-cell communication mediated by secreted proteins with permutation testing.</dd>
+  <dd>Compute spatial cell-cell communication mediated by secreted proteins with permutation testing. <strong>Caution:</strong> the default reproduces published SecAct, which selects proteins on the same data it tests, applies BH only to tests passing the data-dependent <code>ratio_cutoff</code>, and uses a null that ignores spatial autocorrelation, so its p-values are anti-conservative. Use <code>prefilter_split=True</code>, <code>fdr_scope="all_tests"</code>, and <code>null="toroidal"</code> for corrected inference.</dd>
 
   <dt><code>secact_coxph_regression(activity_matrix, survival_data)</code></dt>
   <dd>Cox proportional hazards regression for secreted protein risk scores in bulk cohorts.</dd>

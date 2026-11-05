@@ -980,6 +980,9 @@ def secact_spatial_ccc(
     n_background: int = 1000,
     seed: int = 123,
     n_jobs: int = 1,
+    fdr_scope: str = "filtered",
+    prefilter_split: bool = False,
+    null: str = "permutation",
 ) -> ad.AnnData:
     """Compute spatial cell-cell communication mediated by secreted proteins.
 
@@ -1004,16 +1007,64 @@ def secact_spatial_ccc(
     padj_cutoff : float
         BH-adjusted p-value cutoff. Default: 0.01.
     n_background : int
-        Number of background permutations. Default: 1000.
+        Number of background permutations (or toroidal shifts). Default: 1000.
     seed : int
         Random seed. Default: 123.
     n_jobs : int
         Number of parallel jobs. Default: 1.
+    fdr_scope : {"filtered", "all_tests"}
+        ``"filtered"`` (default, published SecAct behavior) tests and
+        BH-adjusts only (sender, protein, receiver) triples whose observed
+        ``ratio > ratio_cutoff``. ``"all_tests"`` computes p-values for every
+        triple, applies BH over all of them, and only then applies the ratio
+        cutoff as a post hoc reporting filter.
+    prefilter_split : bool
+        If True, select secreted proteins (Spearman r/padj) on a random half
+        of the cells and run the CCC test on the other half only. Default
+        False (published behavior: select and test on the same cells).
+    null : {"permutation", "toroidal"}
+        ``"permutation"`` (default, published) compares against random
+        within-type sender/receiver pairs, one-sided. ``"toroidal"`` rigidly
+        shifts receiver-type coordinates by a random vector modulo the
+        bounding box (senders fixed), recomputes neighbors, and reports a
+        two-sided p = min(1, 2 * min tail), tails as (1 + count) / (B + 1).
 
     Returns
     -------
     AnnData with CCC results in adata.uns['spacet']['SecAct_output']
+
+    Notes
+    -----
+    The default reproduces the published method, which has three known
+    statistical weaknesses; the options above address each one:
+
+    * Proteins are pre-selected by a Spearman test on the same data that is
+      then tested (double dipping). Use ``prefilter_split=True``. Neighbors
+      of selection-half cells can still be test-half cells, so residual
+      spatial dependence between halves remains.
+    * BH is applied only to triples passing the data-dependent
+      ``ratio_cutoff``, so the reported FDR is conditional on a post hoc
+      filter and is not controlled over all tests performed. Use
+      ``fdr_scope="all_tests"``.
+    * The permutation null draws random within-type pairs, destroying
+      spatial autocorrelation, so p-values are anti-conservative on
+      autocorrelated tissue. Use ``null="toroidal"``. It is exact when
+      the fields are stationary on the bounding-box torus; otherwise the
+      wrap seam makes it mildly anti-conservative (simulated independent
+      smooth fields, alpha=0.05: ~0.05 periodic, ~0.09 non-periodic, versus
+      ~0.35 for the permutation null). Shifted receivers that land outside
+      the tissue footprint reduce neighbor counts; draws with no neighbor
+      pairs are discarded.
+
+    Cell-type pairs with no neighboring cells, or where fewer than 5% of
+    both types participate, are skipped in every mode (a geometric
+    criterion independent of expression).
     """
+    if fdr_scope not in ("filtered", "all_tests"):
+        raise ValueError("fdr_scope must be 'filtered' or 'all_tests'.")
+    if null not in ("permutation", "toroidal"):
+        raise ValueError("null must be 'permutation' or 'toroidal'.")
+
     secact_out = _ensure_secact(adata)
     if KEY_SECRETED_PROTEIN_ACTIVITY not in secact_out:
         raise ValueError("Run secact_inference() first.")
@@ -1044,6 +1095,7 @@ def secact_spatial_ccc(
     name_to_idx = {name: i for i, name in enumerate(cell_names)}
     common_idx = np.array([name_to_idx[s] for s in common_spots], dtype=np.intp)
     cell_types = cell_types_all[common_idx]
+    common_coords = coords[common_idx].astype(np.float64)
     act_new = act[common_spots]
     expr_new = expr[common_spots]
     n_cells = len(common_spots)
@@ -1063,43 +1115,23 @@ def secact_spatial_ccc(
     i_arr = np.array(i_list, dtype=int)
     j_arr = np.array(j_list, dtype=int)
 
-    # Neighbor-aggregated expression for SP filtering
-    adj = sparse.csr_matrix(
-        (np.ones(len(i_arr)), (i_arr, j_arr)),
-        shape=(n_cells, n_cells),
-    )
-
-    expr_new_aggr = pd.DataFrame(
-        expr_new.values @ adj,
-        index=expr_new.index,
-        columns=common_spots,
-    )
-
-    # Filter SPs by Spearman correlation (reuse if available)
-    if "ccc_SP" in secact_out and secact_out["ccc_SP"] is not None:
-        corr_df = secact_out["ccc_SP"]
+    if prefilter_split:
+        split_rng = np.random.default_rng(seed)
+        in_select = np.zeros(n_cells, dtype=bool)
+        in_select[split_rng.permutation(n_cells)[: n_cells // 2]] = True
+        sel = in_select[i_arr] & in_select[j_arr]
+        corr_df = _ccc_sp_filter(
+            act_new, expr_new, i_arr[sel], j_arr[sel], n_cells, np.where(in_select)[0]
+        )
+        in_test = ~in_select
+        keep = in_test[i_arr] & in_test[j_arr]
+        i_arr, j_arr = i_arr[keep], j_arr[keep]
     else:
-        corr_data = []
-        for gene_name in act_new.index:
-            act_gene = act_new.loc[gene_name].values
-            if gene_name in expr_new.index:
-                exp_gene = expr_new_aggr.loc[gene_name].values
-                r, p = stats.spearmanr(act_gene, exp_gene)
-                corr_data.append({"gene": gene_name, "r": r, "p": p})
-            else:
-                corr_data.append({"gene": gene_name, "r": np.nan, "p": np.nan})
-        corr_df = pd.DataFrame(corr_data).set_index("gene")
-
-        valid_mask = ~corr_df["p"].isna()
-        padj = np.full(len(corr_df), np.nan)
-        if valid_mask.any():
-            from statsmodels.stats.multitest import multipletests
-
-            _, padj_valid, _, _ = multipletests(
-                corr_df.loc[valid_mask, "p"].values, method="fdr_bh"
-            )
-            padj[valid_mask.values] = padj_valid
-        corr_df["padj"] = padj
+        in_test = np.ones(n_cells, dtype=bool)
+        if "ccc_SP" in secact_out and secact_out["ccc_SP"] is not None:
+            corr_df = secact_out["ccc_SP"]
+        else:
+            corr_df = _ccc_sp_filter(act_new, expr_new, i_arr, j_arr, n_cells, None)
 
     keep_mask = ~corr_df["r"].isna() & (corr_df["r"] > 0.05) & (corr_df["padj"] < 0.01)
     corr_genes = corr_df.index[keep_mask].tolist()
@@ -1110,7 +1142,7 @@ def secact_spatial_ccc(
     logger.info("Step 2. CCC")
 
     unique_types = sorted(set(cell_types))
-    cell_groups = {ct: np.where(cell_types == ct)[0] for ct in unique_types}
+    cell_groups = {ct: np.where((cell_types == ct) & in_test)[0] for ct in unique_types}
 
     # Generate unique cell-type pairs (ct1 > ct2 alphabetically)
     ct_pairs = []
@@ -1119,7 +1151,16 @@ def secact_spatial_ccc(
             if ct1 > ct2:
                 ct_pairs.append((ct1, ct2))
 
+    tested_genes = [
+        sp for sp in corr_genes if sp in expr_new.index and sp in act_new.index
+    ]
+    gene_row = {sp: g for g, sp in enumerate(tested_genes)}
+    expr_mat = expr_new.loc[tested_genes].values if tested_genes else None
+    act_mat = act_new.loc[tested_genes].values if tested_genes else None
+
     rng = np.random.RandomState(seed)
+    torus_rng = np.random.default_rng(seed)
+    all_tests = fdr_scope == "all_tests"
     ccc_results = []
 
     for ct1, ct2 in ct_pairs:
@@ -1141,9 +1182,36 @@ def secact_spatial_ccc(
         if unique_i / len(cells1) < 0.05 and unique_j / len(cells2) < 0.05:
             continue
 
-        # Background pairs
-        bg_i = rng.choice(cells1, n_neighbor * n_background, replace=True)
-        bg_j = rng.choice(cells2, n_neighbor * n_background, replace=True)
+        if null == "permutation":
+            bg_i = rng.choice(cells1, n_neighbor * n_background, replace=True)
+            bg_j = rng.choice(cells2, n_neighbor * n_background, replace=True)
+            null_12 = null_21 = None
+        else:
+            null_12 = _toroidal_null(
+                common_coords,
+                cells1,
+                cells2,
+                expr_mat,
+                act_mat,
+                radius,
+                n_background,
+                torus_rng,
+            )
+            null_21 = _toroidal_null(
+                common_coords,
+                cells2,
+                cells1,
+                expr_mat,
+                act_mat,
+                radius,
+                n_background,
+                torus_rng,
+            )
+
+        directions = (
+            (ct1, ct2, cells1, cells2, pair_i, pair_j, null_12),
+            (ct2, ct1, cells2, cells1, pair_j, pair_i, null_21),
+        )
 
         for sp in corr_genes:
             if sp not in expr_new.index or sp not in act_new.index:
@@ -1152,55 +1220,42 @@ def secact_spatial_ccc(
             exp_sp = expr_new.loc[sp].values
             act_sp = act_new.loc[sp].values
 
-            # Direction 1: exp(ct1) * act(ct2)
-            ccc_vec = exp_sp[pair_i] * act_sp[pair_j]
-            n_comm = np.sum(ccc_vec > 0)
-            pos_ratio = n_comm / n_neighbor
+            for k, (snd, rcv, c_s, c_r, p_s, p_r, null_d) in enumerate(directions):
+                ccc_vec = exp_sp[p_s] * act_sp[p_r]
+                n_comm = np.sum(ccc_vec > 0)
+                pos_ratio = n_comm / n_neighbor
+                passes = pos_ratio > ratio_cutoff
+                if not (passes or all_tests):
+                    continue
 
-            if pos_ratio > ratio_cutoff:
                 ccc_raw = np.mean(ccc_vec)
-                bg_vec = exp_sp[bg_i] * act_sp[bg_j]
-                bg_means = bg_vec.reshape(n_background, n_neighbor).mean(axis=1)
-                pv = (np.sum(bg_means >= ccc_raw) + 1) / (n_background + 1)
-
-                ccc_results.append(
-                    {
-                        "sender": ct1,
-                        "secretedProtein": sp,
-                        "receiver": ct2,
-                        "sender_count": len(cells1),
-                        "receiver_count": len(cells2),
-                        "neighboringCellPairs": n_neighbor,
-                        "communicatingCellPairs": int(n_comm),
-                        "ratio": pos_ratio,
-                        "pv": pv,
-                    }
-                )
-
-            # Direction 2: exp(ct2) * act(ct1)
-            ccc_vec = exp_sp[pair_j] * act_sp[pair_i]
-            n_comm = np.sum(ccc_vec > 0)
-            pos_ratio = n_comm / n_neighbor
-
-            if pos_ratio > ratio_cutoff:
-                ccc_raw = np.mean(ccc_vec)
-                bg_vec = exp_sp[bg_j] * act_sp[bg_i]
-                bg_means = bg_vec.reshape(n_background, n_neighbor).mean(axis=1)
-                pv = (np.sum(bg_means >= ccc_raw) + 1) / (n_background + 1)
-
-                ccc_results.append(
-                    {
-                        "sender": ct2,
-                        "secretedProtein": sp,
-                        "receiver": ct1,
-                        "sender_count": len(cells2),
-                        "receiver_count": len(cells1),
-                        "neighboringCellPairs": n_neighbor,
-                        "communicatingCellPairs": int(n_comm),
-                        "ratio": pos_ratio,
-                        "pv": pv,
-                    }
-                )
+                row = {
+                    "sender": snd,
+                    "secretedProtein": sp,
+                    "receiver": rcv,
+                    "sender_count": len(c_s),
+                    "receiver_count": len(c_r),
+                    "neighboringCellPairs": n_neighbor,
+                    "communicatingCellPairs": int(n_comm),
+                    "ratio": pos_ratio,
+                }
+                if null_d is None:
+                    bi, bj = (bg_i, bg_j) if k == 0 else (bg_j, bg_i)
+                    bg_vec = exp_sp[bi] * act_sp[bj]
+                    bg_means = bg_vec.reshape(n_background, n_neighbor).mean(axis=1)
+                    row["pv"] = (np.sum(bg_means >= ccc_raw) + 1) / (n_background + 1)
+                else:
+                    draws = null_d[:, gene_row[sp]]
+                    denom = len(draws) + 1
+                    p_hi = (np.sum(draws >= ccc_raw) + 1) / denom
+                    p_lo = (np.sum(draws <= ccc_raw) + 1) / denom
+                    row["pv"] = min(1.0, 2.0 * min(p_hi, p_lo))
+                    row["ccc"] = ccc_raw
+                    row["null_mean"] = float(draws.mean()) if len(draws) else np.nan
+                    row["n_null"] = len(draws)
+                if all_tests:
+                    row["ratio_pass"] = bool(passes)
+                ccc_results.append(row)
 
     if ccc_results:
         ccc_df = pd.DataFrame(ccc_results)
@@ -1209,16 +1264,99 @@ def secact_spatial_ccc(
 
         _, pv_adj, _, _ = multipletests(ccc_df["pv"].values, method="fdr_bh")
         ccc_df["pv_adj"] = pv_adj
+        if all_tests:
+            ccc_df = ccc_df[ccc_df["ratio_pass"]].drop(columns="ratio_pass")
         ccc_df = ccc_df[ccc_df["pv_adj"] < padj_cutoff]
         ccc_df = ccc_df.sort_values("pv_adj")
     else:
         ccc_df = pd.DataFrame()
 
-    secact_out["ccc_SP"] = corr_df
+    if prefilter_split:
+        secact_out["ccc_SP_split"] = corr_df
+    else:
+        secact_out["ccc_SP"] = corr_df
     secact_out["SecretedProteinCCC"] = ccc_df
+    if all_tests or prefilter_split or null != "permutation":
+        secact_out["SecretedProteinCCC_info"] = {
+            "fdr_scope": fdr_scope,
+            "n_tests": len(ccc_results),
+            "ratio_filter": "post hoc, applied after BH" if all_tests else "pre-BH",
+            "prefilter_split": bool(prefilter_split),
+            "null": null,
+        }
 
     logger.info("CCC done: %d significant interactions.", len(ccc_df))
     return adata
+
+
+def _ccc_sp_filter(act_df, expr_df, i_arr, j_arr, n_cells, cells):
+    """Spearman(activity, neighbor-summed expression) per protein, with BH.
+
+    ``cells`` restricts the correlation to those columns (None = all).
+    """
+    adj = sparse.csr_matrix(
+        (np.ones(len(i_arr)), (i_arr, j_arr)),
+        shape=(n_cells, n_cells),
+    )
+    expr_aggr = pd.DataFrame(
+        expr_df.values @ adj, index=expr_df.index, columns=expr_df.columns
+    )
+
+    corr_data = []
+    for gene_name in act_df.index:
+        act_gene = act_df.loc[gene_name].values
+        if gene_name in expr_df.index:
+            exp_gene = expr_aggr.loc[gene_name].values
+            if cells is not None:
+                act_gene, exp_gene = act_gene[cells], exp_gene[cells]
+            r, p = stats.spearmanr(act_gene, exp_gene)
+            corr_data.append({"gene": gene_name, "r": r, "p": p})
+        else:
+            corr_data.append({"gene": gene_name, "r": np.nan, "p": np.nan})
+    corr_df = pd.DataFrame(corr_data).set_index("gene")
+
+    valid_mask = ~corr_df["p"].isna()
+    padj = np.full(len(corr_df), np.nan)
+    if valid_mask.any():
+        from statsmodels.stats.multitest import multipletests
+
+        _, padj_valid, _, _ = multipletests(
+            corr_df.loc[valid_mask, "p"].values, method="fdr_bh"
+        )
+        padj[valid_mask.values] = padj_valid
+    corr_df["padj"] = padj
+    return corr_df
+
+
+def _toroidal_null(coords, senders, receivers, expr_mat, act_mat, radius, n_draws, rng):
+    """Null of mean(expr[sender] * act[receiver]) over neighbor pairs.
+
+    Receiver coordinates are rigidly shifted by a uniform random vector modulo
+    the bounding box of all cells; senders stay fixed. Returns an array of
+    shape (n_valid_draws, n_genes); draws with no neighbor pairs are dropped.
+    """
+    if expr_mat is None:
+        return np.empty((0, 0))
+    lo = coords.min(axis=0)
+    span = coords.max(axis=0) - lo
+    span[span == 0] = 1.0
+    sender_tree = KDTree(coords[senders])
+    E_s_T = expr_mat[:, senders].T
+    A_r = act_mat[:, receivers]
+    rcv = coords[receivers] - lo
+    out = []
+    for _ in range(n_draws):
+        shifted = np.mod(rcv + rng.uniform(0.0, 1.0, 2) * span, span)
+        adj = sender_tree.sparse_distance_matrix(
+            KDTree(shifted), radius, output_type="coo_matrix"
+        )
+        if adj.nnz == 0:
+            continue
+        counts = sparse.csr_matrix(
+            (np.ones(adj.nnz), (adj.row, adj.col)), shape=adj.shape
+        )
+        out.append(((counts.T @ E_s_T).T * A_r).sum(axis=1) / adj.nnz)
+    return np.array(out) if out else np.empty((0, expr_mat.shape[0]))
 
 
 # ---------------------------------------------------------------------------
