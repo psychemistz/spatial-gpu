@@ -373,7 +373,7 @@ def gpu_nnls_batch(A, B):
     return X
 
 
-def gpu_cdist(A, B):
+def gpu_cdist(A, B, row_offset=None, col_offset=0):
     """
     Compute pairwise Euclidean distances between rows of A and rows of B on GPU.
 
@@ -383,6 +383,10 @@ def gpu_cdist(A, B):
         (n, d) CuPy array of n points in d-dimensional space.
     B : cupy.ndarray
         (m, d) CuPy array of m points in d-dimensional space.
+    row_offset, col_offset : int, optional
+        Global indices of ``A[0]`` and ``B[0]`` when both are slices of one
+        point set. Entries with ``row_offset + i == col_offset + j`` (the true
+        self-distances) are set to exactly zero. ``A is B`` implies offsets 0.
 
     Returns
     -------
@@ -392,21 +396,28 @@ def gpu_cdist(A, B):
     """
     import cupy as cp
 
-    # ||a - b||^2 = ||a||^2 + ||b||^2 - 2 * a @ b.T
-    # This expansion is fast but suffers from catastrophic cancellation when
-    # A and B share identical rows (e.g. self-distance).  We clamp negatives
-    # to zero *before* sqrt, but tiny positive residuals (~eps * ||a||^2) can
-    # survive and produce spurious ~1e-8 distances after sqrt.  To fix this
-    # we detect the self-distance case (A is B) and zero the diagonal.
-    A_sq = (A * A).sum(axis=1, keepdims=True)  # (n, 1)
-    B_sq = (B * B).sum(axis=1, keepdims=True)  # (m, 1)
-    cross = A @ B.T  # (n, m)
-    dist_sq = A_sq + B_sq.T - 2.0 * cross
-    dist_sq = cp.maximum(dist_sq, 0.0)
+    n, d = A.shape
+    m = B.shape[0]
+    if d <= 8:
+        # Direct differences: exact zeros for identical rows, no cancellation.
+        dist_sq = cp.zeros((n, m), dtype=cp.result_type(A, B))
+        for k in range(d):
+            diff = A[:, k : k + 1] - B[:, k][None, :]
+            diff *= diff
+            dist_sq += diff
+    else:
+        # ||a||^2 + ||b||^2 - 2 a.b leaves ~eps*||a||^2 residuals on the diagonal.
+        A_sq = (A * A).sum(axis=1, keepdims=True)
+        B_sq = (B * B).sum(axis=1, keepdims=True)
+        dist_sq = cp.maximum(A_sq + B_sq.T - 2.0 * (A @ B.T), 0.0)
 
-    # Zero diagonal for self-distance to avoid floating-point artifacts
-    if A.data.ptr == B.data.ptr:
-        cp.fill_diagonal(dist_sq, 0.0)
+    if row_offset is None and A is B:
+        row_offset = 0
+    if row_offset is not None:
+        r = cp.arange(n)
+        c = r + (row_offset - col_offset)
+        ok = (c >= 0) & (c < m)
+        dist_sq[r[ok], c[ok]] = 0.0
 
     return cp.sqrt(dist_sq)
 

@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_GPU_CHUNK = 5000
+
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -75,11 +77,6 @@ def cal_weights(
 
     from spatialgpu.core.backend import get_backend
 
-    backend = get_backend()
-
-    if backend.is_gpu_active and n_spots > 1000:
-        return _cal_weights_gpu(coords, n_spots, radius, sigma, diag_as_zero)
-
     logger.info(
         "Building weight matrix: %d spots, radius=%.0f um, sigma=%.0f.",
         n_spots,
@@ -87,62 +84,64 @@ def cal_weights(
         sigma,
     )
 
-    # KD-tree radius search
+    if get_backend().is_gpu_active and n_spots > 1000:
+        rows, cols = _radius_pairs_gpu(coords, radius)
+    else:
+        rows, cols = _radius_pairs_cpu(coords, radius)
+
+    W = _weights_from_pairs(coords, rows, cols, radius, sigma, k, diag_as_zero)
+    logger.info("Weight matrix: %d non-zero entries.", W.nnz)
+    return W
+
+
+def _radius_pairs_cpu(coords: np.ndarray, radius: float):
+    """Row-major (row, col) pairs within *radius*, cols sorted within each row."""
     tree = KDTree(coords)
     neighbors = tree.query_ball_tree(tree, r=radius)
+    rows = [np.full(len(nb), i, dtype=np.intp) for i, nb in enumerate(neighbors)]
+    cols = [np.asarray(nb, dtype=np.intp) for nb in neighbors]
+    if not rows:
+        return np.array([], dtype=np.intp), np.array([], dtype=np.intp)
+    return np.concatenate(rows), np.concatenate(cols)
 
-    # Flatten neighbor lists into COO triplets
-    row_list = []
-    col_list = []
-    for i, nbrs in enumerate(neighbors):
-        nbrs_arr = np.asarray(nbrs, dtype=np.intp)
-        # Exclude self
-        nbrs_arr = nbrs_arr[nbrs_arr != i]
-        if len(nbrs_arr) > 0:
-            row_list.append(np.full(len(nbrs_arr), i, dtype=np.intp))
-            col_list.append(nbrs_arr)
 
-    if row_list:
-        all_rows = np.concatenate(row_list)
-        all_cols = np.concatenate(col_list)
-        # Vectorized distance and weight computation
-        diffs = coords[all_rows] - coords[all_cols]
-        dists = np.sqrt(np.sum(diffs**2, axis=1))
-        valid = (dists > 0) & (dists <= radius)
-        all_rows = all_rows[valid]
-        all_cols = all_cols[valid]
-        dists = dists[valid]
-        all_vals = np.exp(-(dists**2) / (2.0 * sigma**2))
-    else:
-        all_rows = np.array([], dtype=np.intp)
-        all_cols = np.array([], dtype=np.intp)
-        all_vals = np.array([], dtype=np.float64)
+def _weights_from_pairs(
+    coords: np.ndarray,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    radius: float,
+    sigma: float,
+    k: int | None,
+    diag_as_zero: bool,
+) -> sparse.csr_matrix:
+    """Shared CPU/GPU finishing: exact distances, RBF, top-k, optional identity."""
+    n_spots = coords.shape[0]
+    rows = np.asarray(rows, dtype=np.intp)
+    cols = np.asarray(cols, dtype=np.intp)
+    off = rows != cols
+    rows, cols = rows[off], cols[off]
+    diffs = coords[rows] - coords[cols]
+    dists = np.sqrt(np.sum(diffs**2, axis=1))
+    valid = (dists > 0) & (dists <= radius)
+    rows, cols, dists = rows[valid], cols[valid], dists[valid]
+    vals = np.exp(-(dists**2) / (2.0 * sigma**2))
 
-    W = sparse.csr_matrix(
-        (all_vals, (all_rows, all_cols)),
-        shape=(n_spots, n_spots),
-    )
+    W = sparse.csr_matrix((vals, (rows, cols)), shape=(n_spots, n_spots))
 
     # Optionally limit to k nearest neighbors per spot
     if k is not None and k < n_spots:
-        W_csr = W.tocsr()
         for i in range(n_spots):
-            start, end = W_csr.indptr[i], W_csr.indptr[i + 1]
+            start, end = W.indptr[i], W.indptr[i + 1]
             nnz_row = end - start
             if nnz_row > k:
-                row_data = W_csr.data[start:end]
-                # Zero out all but top-k weights
-                keep = np.argpartition(row_data, -k)[-k:]
+                keep = np.argpartition(W.data[start:end], -k)[-k:]
                 mask = np.ones(nnz_row, dtype=bool)
                 mask[keep] = False
-                W_csr.data[start:end][mask] = 0.0
-        W_csr.eliminate_zeros()
-        W = W_csr
+                W.data[start:end][mask] = 0.0
+        W.eliminate_zeros()
 
     if not diag_as_zero:
         W = W + sparse.eye(n_spots, dtype=np.float64, format="csr")
-
-    logger.info("Weight matrix: %d non-zero entries.", W.nnz)
 
     return W
 
@@ -518,50 +517,33 @@ def _store_result(adata: ad.AnnData, mode: str, result_df: pd.DataFrame) -> None
     adata.uns[UNS_SPACET][KEY_SPATIAL_CORR][mode] = result_df
 
 
-def _cal_weights_gpu(coords, n_spots, radius, sigma, diag_as_zero):
-    """GPU implementation of cal_weights using chunked cdist."""
+def _radius_pairs_gpu(coords: np.ndarray, radius: float):
+    """Candidate (row, col) pairs within *radius* via chunked GPU cdist.
+
+    Same row-major, col-sorted order as ``_radius_pairs_cpu``. A tiny slack on
+    the radius absorbs FMA rounding; ``_weights_from_pairs`` applies the exact
+    host-side cutoff so CPU and GPU produce identical matrices.
+    """
     import cupy as cp
 
     from spatialgpu.core.gpu_ops import gpu_cdist
 
+    n_spots = coords.shape[0]
     coords_gpu = cp.asarray(coords)
-    chunk_size = min(5000, n_spots)
-    rows_list, cols_list, vals_list = [], [], []
+    chunk_size = min(_GPU_CHUNK, n_spots)
+    cutoff = radius * (1.0 + 1e-9)
+    rows_list, cols_list = [], []
 
     for i in range(0, n_spots, chunk_size):
-        end_i = min(i + chunk_size, n_spots)
-        dists = gpu_cdist(coords_gpu[i:end_i], coords_gpu)
+        dists = gpu_cdist(coords_gpu[i : i + chunk_size], coords_gpu, row_offset=i)
+        local_rows, local_cols = cp.where(dists <= cutoff)
+        rows_list.append(cp.asnumpy(local_rows).astype(np.intp) + i)
+        cols_list.append(cp.asnumpy(local_cols).astype(np.intp))
+        del dists
 
-        mask = (dists <= radius) & (dists > 0)
-        local_rows, local_cols = cp.where(mask)
-        d_vals = dists[mask]
-        w_vals = cp.exp(-(d_vals**2) / (2 * sigma**2))
-
-        rows_list.append(cp.asnumpy(local_rows) + i)
-        cols_list.append(cp.asnumpy(local_cols))
-        vals_list.append(cp.asnumpy(w_vals))
-
-    if rows_list:
-        all_rows = np.concatenate(rows_list)
-        all_cols = np.concatenate(cols_list)
-        all_vals = np.concatenate(vals_list)
-    else:
-        all_rows = np.array([], dtype=np.int64)
-        all_cols = np.array([], dtype=np.int64)
-        all_vals = np.array([], dtype=np.float64)
-
-    W = sparse.csr_matrix((all_vals, (all_rows, all_cols)), shape=(n_spots, n_spots))
-
-    # Row-normalize (same as CPU path)
-    row_sums = np.asarray(W.sum(axis=1)).ravel()
-    row_sums[row_sums == 0] = 1.0
-    W = sparse.diags(1.0 / row_sums) @ W
-
-    if diag_as_zero:
-        W.setdiag(0)
-        W.eliminate_zeros()
-
-    return W
+    if not rows_list:
+        return np.array([], dtype=np.intp), np.array([], dtype=np.intp)
+    return np.concatenate(rows_list), np.concatenate(cols_list)
 
 
 def _vst_normalize(adata: ad.AnnData) -> np.ndarray:
