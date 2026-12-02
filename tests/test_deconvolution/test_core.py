@@ -225,3 +225,32 @@ def test_normalize_level1_alt_fully_malignant_spot_is_zero_not_nan():
     assert not out.isna().any().any()
     np.testing.assert_allclose(out["s0"].values, [1.0, 0.0, 0.0])
     np.testing.assert_allclose(out["s1"].values, [0.4, 0.45, 0.15])
+
+
+def test_r_compat_uses_constr_optim_even_when_gpu_active(monkeypatch):
+    """solver='r_compat' promises R's constrOptim, not the GPU approximation."""
+    import types
+
+    import spatialgpu.core.backend as backend_mod
+    import spatialgpu.deconvolution.core as core
+
+    rng = np.random.default_rng(0)
+    A = rng.random((30, 3))
+    B = A @ rng.dirichlet([1, 1, 1], 4).T * 0.7
+    theta_sum = np.full(4, 0.7)
+    pp_min = np.full(4, 0.01)
+    pp_max = np.full(4, 0.7)
+    expected = _solve_constrained_batch(
+        A, B, 3, theta_sum, pp_min, pp_max, solver="r_compat"
+    )
+
+    def _no_gpu_qp(*args, **kwargs):
+        raise AssertionError("approximate GPU solver used for r_compat")
+
+    fake = types.SimpleNamespace(is_gpu_active=True)
+    monkeypatch.setattr(backend_mod, "get_backend", lambda: fake)
+    monkeypatch.setattr(core, "_solve_trust_constr_gpu", _no_gpu_qp)
+    got = _solve_constrained_batch(
+        A, B, 3, theta_sum, pp_min, pp_max, solver="r_compat"
+    )
+    np.testing.assert_array_equal(got, expected)

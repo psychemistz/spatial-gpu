@@ -83,8 +83,10 @@ def deconvolution(
         Number of parallel jobs.
     solver : str
         Optimization solver for constrained deconvolution.
-        "auto" (default): NNLS for Level 1, constrOptim for Level 2.
-        "r_compat": constrOptim for all levels (matches R exactly, slower).
+        "auto" (default): NNLS for Level 1, constrOptim for Level 2 (on GPU,
+        a batched approximate QP solver replaces constrOptim).
+        "r_compat": constrOptim for all levels (matches R exactly, slower;
+        always runs on CPU).
         "fast": NNLS/trust-constr for all levels (fastest).
 
     Returns
@@ -1156,8 +1158,9 @@ def _solve_constrained_batch(
     has_lower_bound = np.any(pp_min_arr > 1e-10)
 
     if solver == "r_compat":
+        # Exact constrOptim on CPU even when a GPU is active
         return _solve_constr_optim(
-            A, B, n_cell, theta_sum, pp_min_arr, pp_max_arr, n_jobs
+            A, B, n_cell, theta_sum, pp_min_arr, pp_max_arr, n_jobs, use_gpu=False
         )
     elif solver == "fast":
         if has_lower_bound:
@@ -1282,16 +1285,19 @@ def _solve_constr_optim(
     pp_min_arr: np.ndarray,
     pp_max_arr: np.ndarray,
     n_jobs: int = 1,
+    use_gpu: bool = True,
 ) -> np.ndarray:
     """R-compatible solver using constrOptim (Nelder-Mead + log-barrier).
 
     Matches R's stats::constrOptim(grad=NULL) for Level 2 deconvolution.
     Two-pass: unweighted LS, then weighted by 1/(fitted + 1).
+    With ``use_gpu`` and an active GPU, the batched projected-gradient GPU
+    solver is used instead (approximate, not constrOptim).
     """
     from spatialgpu.core.backend import get_backend
 
     backend = get_backend()
-    if backend.is_gpu_active:
+    if use_gpu and backend.is_gpu_active:
         return _solve_trust_constr_gpu(A, B, n_cell, theta_sum, pp_min_arr, pp_max_arr)
 
     from joblib import Parallel, delayed
