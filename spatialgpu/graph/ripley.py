@@ -44,8 +44,7 @@ def ripley(
         Ripley statistic to compute:
         - "K": Ripley's K function
         - "L": Ripley's L function (variance-stabilized K)
-        - "F": Empty space function (nearest neighbor from random points)
-        - "G": Nearest neighbor function (nearest neighbor distribution)
+        - "F", "G": not implemented yet (raise NotImplementedError)
     spatial_key
         Key in `adata.obsm` containing spatial coordinates.
     radii
@@ -75,6 +74,13 @@ def ripley(
     """
     from spatialgpu.core.backend import get_backend
     from spatialgpu.graph.utils import get_spatial_coords
+
+    if mode in ("F", "G"):
+        raise NotImplementedError(
+            f"Ripley mode '{mode}' is not implemented; use 'K' or 'L'."
+        )
+    if mode not in ("K", "L"):
+        raise ValueError(f"mode must be one of 'K', 'L'; got '{mode}'.")
 
     backend = get_backend()
 

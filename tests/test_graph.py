@@ -281,3 +281,10 @@ def test_knn_one_directional_edge_keeps_true_distance(backend):
     assert dist[1, 2] == pytest.approx(9.0)
     assert dist[0, 1] == pytest.approx(1.0)
 
+
+@pytest.mark.parametrize("mode", ["F", "G"])
+def test_ripley_unimplemented_modes_raise(synthetic_adata, mode):
+    import spatialgpu as sp
+
+    with pytest.raises(NotImplementedError):
+        sp.graph.ripley(synthetic_adata, cluster_key="cluster", mode=mode, copy=True)
