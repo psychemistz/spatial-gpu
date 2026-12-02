@@ -314,6 +314,66 @@ class TestVisualizeSpatialFeature:
             )
 
 
+class TestSpotAlignment:
+    """Values must land on their own spot when propMat lacks some spots."""
+
+    @staticmethod
+    def _drop_first_spot(adata):
+        prop_mat = adata.uns["spacet"]["deconvolution"]["propMat"]
+        adata.uns["spacet"]["deconvolution"]["propMat"] = prop_mat.iloc[:, 1:]
+        return prop_mat.iloc[:, 1:]
+
+    def test_cell_fraction_values_on_own_spot(self, mock_adata):
+        prop_mat = self._drop_first_spot(mock_adata)
+        fig, ax = plt.subplots()
+        visualize_spatial_feature(
+            mock_adata,
+            spatial_type="CellFraction",
+            spatial_features=["CAF"],
+            ax=ax,
+        )
+        coords = _get_spot_coordinates(mock_adata)
+        spot_at = {tuple(c): s for c, s in zip(coords, mock_adata.obs_names)}
+        pc = ax.collections[0]
+        vals = np.ma.filled(pc.get_array(), np.nan)
+        offsets = pc.get_offsets()
+        plotted = {}
+        for xy, v in zip(offsets, vals):
+            if np.isfinite(v):
+                plotted[spot_at[tuple(xy)]] = v
+        assert set(plotted) == set(prop_mat.columns)
+        for spot, v in plotted.items():
+            assert v == pytest.approx(prop_mat.loc["CAF", spot])
+        plt.close(fig)
+
+    def test_most_abundant_skips_missing_spot(self, mock_adata):
+        prop_mat = self._drop_first_spot(mock_adata)
+        fig, ax = plt.subplots()
+        visualize_spatial_feature(
+            mock_adata,
+            spatial_type="MostAbundantCellType",
+            spatial_features=["SubLineage"],
+            ax=ax,
+        )
+        coords = _get_spot_coordinates(mock_adata)
+        spot_at = {tuple(c): s for c, s in zip(coords, mock_adata.obs_names)}
+        expected = prop_mat.idxmax(axis=0)
+        n_plotted = 0
+        for pc in ax.collections:
+            label = pc.get_label()
+            for xy in pc.get_offsets():
+                assert expected[spot_at[tuple(xy)]] == label
+                n_plotted += 1
+        assert n_plotted == prop_mat.shape[1]
+        plt.close(fig)
+
+    def test_cell_type_composition_with_missing_spot(self, mock_adata):
+        self._drop_first_spot(mock_adata)
+        fig = visualize_spatial_feature(mock_adata, spatial_type="CellTypeComposition")
+        assert fig is not None
+        plt.close(fig)
+
+
 class TestVisualizeColocalization:
     def test_basic(self, mock_adata_with_cci):
         fig = visualize_colocalization(mock_adata_with_cci)
