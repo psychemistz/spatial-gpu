@@ -243,3 +243,41 @@ class TestInteractionMatrix:
         )
 
         assert interaction.shape == (4, 4)
+
+
+def _gpu_available():
+    try:
+        import cupy as cp
+
+        cp.cuda.runtime.getDeviceCount()
+        return True
+    except Exception:
+        return False
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "cpu",
+        pytest.param(
+            "gpu",
+            marks=pytest.mark.skipif(not _gpu_available(), reason="No GPU"),
+        ),
+    ],
+)
+def test_knn_one_directional_edge_keeps_true_distance(backend):
+    import spatialgpu as sp
+    from spatialgpu.graph.neighbors import knn_graph
+
+    # k=1: 0<->1 mutual (d=1); 2->1 only (d=9)
+    coords = np.array([[0.0, 0.0], [1.0, 0.0], [10.0, 0.0]])
+    try:
+        sp.set_backend(backend)
+        _, dist = knn_graph(coords, n_neighbors=1)
+    finally:
+        sp.set_backend("auto")
+    dist = dist.toarray()
+    np.testing.assert_allclose(dist, dist.T)
+    assert dist[1, 2] == pytest.approx(9.0)
+    assert dist[0, 1] == pytest.approx(1.0)
+

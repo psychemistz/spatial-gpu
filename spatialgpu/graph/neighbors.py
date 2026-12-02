@@ -272,10 +272,8 @@ def _knn_graph_gpu(
     connectivities = (connectivities + connectivities.T).astype(bool).astype(float)
     connectivities = sparse.csr_matrix(connectivities)
 
-    distances_sym = (distances + distances.T) / 2
-    distances_sym.data[distances_sym.data == 0] = np.inf
-    distances = distances_sym.minimum(distances + distances.T)
-    distances = sparse.csr_matrix(distances)
+    # Union of both directions; an edge stored once keeps its full distance
+    distances = sparse.csr_matrix(distances.maximum(distances.T))
 
     if set_diag:
         connectivities.setdiag(1)
@@ -321,8 +319,8 @@ def _knn_graph_cpu(
     connectivities = (connectivities + connectivities.T).astype(bool).astype(float)
     connectivities = sparse.csr_matrix(connectivities)
 
-    distances_sym = (distances + distances.T) / 2
-    distances = sparse.csr_matrix(distances_sym)
+    # Union of both directions; an edge stored once keeps its full distance
+    distances = sparse.csr_matrix(distances.maximum(distances.T))
 
     if set_diag:
         connectivities.setdiag(1)
