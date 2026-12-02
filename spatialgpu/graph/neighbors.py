@@ -190,8 +190,9 @@ def _knn_graph_gpu(
 
     n_cells = coords.shape[0]
 
-    # Transfer to GPU
-    coords_gpu = to_gpu(coords.astype(np.float32))
+    # Transfer to GPU. Center and keep float64: the ||a||^2 + ||b||^2 - 2ab
+    # expansion in float32 loses whole units at Xenium/CosMx coordinate scales.
+    coords_gpu = to_gpu(coords.astype(np.float64) - coords.mean(axis=0))
 
     try:
         cuml = backend.get_cuml()
@@ -220,7 +221,7 @@ def _knn_graph_gpu(
 
         k = n_neighbors + 1  # Include self
         chunk_size = min(5000, n_cells)
-        all_distances = np.empty((n_cells, k), dtype=np.float32)
+        all_distances = np.empty((n_cells, k), dtype=np.float64)
         all_indices = np.empty((n_cells, k), dtype=np.int64)
 
         # Pre-compute loop-invariant squared norms
@@ -252,9 +253,7 @@ def _knn_graph_gpu(
         indices_arr = all_indices
 
     # Build sparse matrices (exclude self-neighbors)
-    row_indices = np.repeat(np.arange(n_cells), n_neighbors)
-    col_indices = indices_arr[:, 1:].ravel()  # Skip first column (self)
-    dist_values = distances_arr[:, 1:].ravel()
+    row_indices, col_indices, dist_values = _knn_edges(coords, indices_arr)
 
     # Connectivity matrix (binary)
     connectivities = sparse.csr_matrix(
@@ -281,6 +280,26 @@ def _knn_graph_gpu(
     return connectivities, distances
 
 
+def _knn_edges(
+    coords: NDArray, indices_arr: NDArray
+) -> tuple[NDArray, NDArray, NDArray]:
+    """Turn (n_cells, k+1) neighbour indices into k edges per cell.
+
+    Drops each row's own index wherever it appears (with duplicate
+    coordinates or float32 rounding it need not be column 0), else the
+    farthest column, and recomputes edge lengths in float64.
+    """
+    n_cells, k1 = indices_arr.shape
+    is_self = indices_arr == np.arange(n_cells)[:, None]
+    is_self[~is_self.any(axis=1), -1] = True
+    keep = ~is_self
+    row_indices = np.repeat(np.arange(n_cells), k1 - 1)
+    col_indices = indices_arr[keep].astype(np.int64)
+    coords64 = np.asarray(coords, dtype=np.float64)
+    dist_values = np.linalg.norm(coords64[row_indices] - coords64[col_indices], axis=1)
+    return row_indices, col_indices, dist_values
+
+
 def _knn_graph_cpu(
     coords: NDArray,
     n_neighbors: int,
@@ -301,9 +320,7 @@ def _knn_graph_cpu(
     distances_arr, indices_arr = nn.kneighbors(coords)
 
     # Build sparse matrices (exclude self)
-    row_indices = np.repeat(np.arange(n_cells), n_neighbors)
-    col_indices = indices_arr[:, 1:].ravel()
-    dist_values = distances_arr[:, 1:].ravel()
+    row_indices, col_indices, dist_values = _knn_edges(coords, indices_arr)
 
     connectivities = sparse.csr_matrix(
         (np.ones(len(row_indices)), (row_indices, col_indices)),

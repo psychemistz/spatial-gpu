@@ -288,3 +288,46 @@ def test_ripley_unimplemented_modes_raise(synthetic_adata, mode):
 
     with pytest.raises(NotImplementedError):
         sp.graph.ripley(synthetic_adata, cluster_key="cluster", mode=mode, copy=True)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "cpu",
+        pytest.param(
+            "gpu",
+            marks=pytest.mark.skipif(not _gpu_available(), reason="No GPU"),
+        ),
+    ],
+)
+def test_knn_no_self_loops_with_duplicate_coords(backend):
+    import spatialgpu as sp
+    from spatialgpu.graph.neighbors import knn_graph
+
+    coords = np.array([[0.0, 0.0], [0.0, 0.0], [5.0, 0.0], [9.0, 0.0], [0.0, 0.0]])
+    try:
+        sp.set_backend(backend)
+        conn, _ = knn_graph(coords, n_neighbors=2)
+    finally:
+        sp.set_backend("auto")
+    assert conn.diagonal().sum() == 0
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="No GPU")
+def test_knn_gpu_matches_cpu_at_large_coordinates():
+    """float32 GPU distances must not drop true neighbours at Xenium scale."""
+    import spatialgpu as sp
+    from spatialgpu.graph.neighbors import knn_graph
+
+    rng = np.random.default_rng(0)
+    coords = rng.uniform(0, 20000, (2000, 2))
+    try:
+        sp.set_backend("cpu")
+        conn_cpu, dist_cpu = knn_graph(coords, n_neighbors=6)
+        sp.set_backend("gpu")
+        conn_gpu, dist_gpu = knn_graph(coords, n_neighbors=6)
+    finally:
+        sp.set_backend("auto")
+    assert conn_gpu.diagonal().sum() == 0
+    assert (conn_gpu != conn_cpu).nnz == 0
+    assert abs(dist_gpu - dist_cpu).max() < 1e-6
