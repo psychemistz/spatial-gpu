@@ -39,10 +39,9 @@ class TestGPUDeconvolutionEquivalence:
         sp.set_backend("cpu")
         cpu_result = _solve_nnls(A, B, n_cell, theta_sum, pp_max_arr)
 
-        sp.set_backend("auto")
-        if sp.get_backend().is_gpu_active:
-            gpu_result = _solve_nnls(A, B, n_cell, theta_sum, pp_max_arr)
-            np.testing.assert_allclose(gpu_result, cpu_result, atol=1e-4)
+        sp.set_backend("gpu")  # raises if the GPU was not detected
+        gpu_result = _solve_nnls(A, B, n_cell, theta_sum, pp_max_arr)
+        np.testing.assert_allclose(gpu_result, cpu_result, atol=1e-4)
         sp.set_backend("auto")
 
     def test_cormat_equivalence(self):
@@ -57,12 +56,11 @@ class TestGPUDeconvolutionEquivalence:
         sp.set_backend("cpu")
         cpu_result = cormat(X, Y, method="spearman")
 
-        sp.set_backend("auto")
-        if sp.get_backend().is_gpu_active:
-            gpu_result = cormat(X, Y, method="spearman")
-            np.testing.assert_allclose(
-                gpu_result["cor_r"].values, cpu_result["cor_r"].values, atol=1e-3
-            )
+        sp.set_backend("gpu")  # raises if the GPU was not detected
+        gpu_result = cormat(X, Y, method="spearman")
+        np.testing.assert_allclose(
+            gpu_result["cor_r"].values, cpu_result["cor_r"].values, atol=1e-3
+        )
         sp.set_backend("auto")
 
     def test_pairwise_spearmanr_equivalence(self):
@@ -76,11 +74,10 @@ class TestGPUDeconvolutionEquivalence:
         sp.set_backend("cpu")
         cpu_rho, cpu_pval = _pairwise_spearmanr(mat)
 
-        sp.set_backend("auto")
-        if sp.get_backend().is_gpu_active:
-            gpu_rho, gpu_pval = _pairwise_spearmanr(mat)
-            np.testing.assert_allclose(gpu_rho, cpu_rho, atol=1e-5)
-            np.testing.assert_allclose(gpu_pval, cpu_pval, atol=1e-4)
+        sp.set_backend("gpu")  # raises if the GPU was not detected
+        gpu_rho, gpu_pval = _pairwise_spearmanr(mat)
+        np.testing.assert_allclose(gpu_rho, cpu_rho, atol=1e-5)
+        np.testing.assert_allclose(gpu_pval, cpu_pval, atol=1e-4)
         sp.set_backend("auto")
 
 
@@ -105,10 +102,9 @@ class TestGPUGeneSetScoreEquivalence:
         sp.set_backend("cpu")
         cpu_scores = _ucell_score(adata, gene_sets)
 
-        sp.set_backend("auto")
-        if sp.get_backend().is_gpu_active:
-            gpu_scores = _ucell_score(adata, gene_sets)
-            np.testing.assert_allclose(gpu_scores.values, cpu_scores.values, atol=1e-5)
+        sp.set_backend("gpu")  # raises if the GPU was not detected
+        gpu_scores = _ucell_score(adata, gene_sets)
+        np.testing.assert_allclose(gpu_scores.values, cpu_scores.values, atol=1e-5)
         sp.set_backend("auto")
 
 
