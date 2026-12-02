@@ -534,7 +534,15 @@ def cci_cell_type_pair(
 
     if content.eq("Both").sum() > 5:
         # Build comparison dataframe
-        network_score = lr_score_mat[1, :]  # Network_Score row
+        # Network_Score row, indexed by the spots it was computed on
+        network_score = (
+            pd.Series(
+                lr_score_mat[1, :],
+                index=cci.get(KEY_LR_NETWORK_SCORE_COLS, adata.obs_names),
+            )
+            .reindex(spot_names)
+            .values
+        )
         fg_df = pd.DataFrame(
             {
                 "group": content.values,

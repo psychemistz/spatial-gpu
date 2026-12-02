@@ -135,3 +135,58 @@ class TestIdentifyInterface:
     def test_missing_malignant_raises(self, mock_adata):
         with pytest.raises(ValueError, match="not found"):
             identify_interface(mock_adata, malignant="NonExistent")
+
+
+class TestCellTypePairAlignment:
+    def test_network_score_aligned_when_propmat_lacks_spots(self):
+        import anndata as ad
+
+        from spatialgpu.deconvolution.interaction import cci_cell_type_pair
+
+        n = 200
+        rng = np.random.default_rng(0)
+        spots = [f"s{i}" for i in range(n)]
+        adata = ad.AnnData(
+            X=np.zeros((n, 1)),
+            obs=pd.DataFrame(index=spots),
+            var=pd.DataFrame(index=["g"]),
+        )
+        base = rng.uniform(0, 0.4, n)
+        a = base + rng.uniform(0, 0.05, n)
+        b = base + rng.uniform(0, 0.05, n)
+        frac = np.vstack([a, b, 1 - a - b])
+        prop_mat = pd.DataFrame(frac, index=["A", "B", "C"], columns=spots)
+        prop_mat = prop_mat.iloc[:, 1:]  # deconvolution dropped one spot
+        score = pd.Series(rng.normal(1, 0.3, n), index=spots)
+        lr = np.vstack([score.values, score.values, np.full(n, 0.5)])
+        coloc = pd.DataFrame(
+            {
+                "cell_type_1": ["A"],
+                "cell_type_2": ["B"],
+                "fraction_rho": [0.3],
+                "fraction_pv": [0.01],
+            }
+        )
+        adata.uns["spacet"] = {
+            "deconvolution": {"propMat": prop_mat},
+            "CCI": {
+                "LRNetworkScore": lr,
+                "LRNetworkScore_columns": spots,
+                "LRNetworkScore_index": [
+                    "Raw_expr",
+                    "Network_Score",
+                    "Network_Score_pv",
+                ],
+                "colocalization": coloc,
+            },
+        }
+
+        cci_cell_type_pair(adata, ["A", "B"])
+
+        cci = adata.uns["spacet"]["CCI"]
+        groups = cci["interaction"]["groupMat"].loc["A_B"]
+        both = score[groups[groups == "Both"].index].values
+        single = score[groups[groups.isin(["A", "B"])].index].values
+        expected = float(f"{_cohens_d(both, single):.2g}")
+        got = cci["interaction"]["testRes"].loc["A_B", "groupCompare_cohen.d"]
+        assert got == expected
