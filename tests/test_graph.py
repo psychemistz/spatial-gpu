@@ -331,3 +331,27 @@ def test_knn_gpu_matches_cpu_at_large_coordinates():
     assert conn_gpu.diagonal().sum() == 0
     assert (conn_gpu != conn_cpu).nnz == 0
     assert abs(dist_gpu - dist_cpu).max() < 1e-6
+
+
+@pytest.mark.parametrize(
+    "func",
+    [
+        "nhood_enrichment",
+        "co_occurrence",
+        "interaction_matrix",
+        "centrality_scores",
+        "ripley",
+    ],
+)
+def test_missing_cluster_labels_raise(synthetic_adata, func):
+    import spatialgpu as sp
+
+    sp.graph.spatial_neighbors(synthetic_adata, n_neighbors=6)
+    labels = synthetic_adata.obs["cluster"].copy()
+    labels.iloc[:5] = np.nan
+    synthetic_adata.obs["cluster"] = labels
+    kwargs = {"nhood_enrichment": {"n_perms": 5}, "ripley": {"n_simulations": 2}}
+    with pytest.raises(ValueError, match="missing"):
+        getattr(sp.graph, func)(
+            synthetic_adata, cluster_key="cluster", copy=True, **kwargs.get(func, {})
+        )

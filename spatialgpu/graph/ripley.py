@@ -73,7 +73,7 @@ def ripley(
     >>> stats["radii"]  # radii used
     """
     from spatialgpu.core.backend import get_backend
-    from spatialgpu.graph.utils import get_spatial_coords
+    from spatialgpu.graph.utils import get_cluster_codes, get_spatial_coords
 
     if mode in ("F", "G"):
         raise NotImplementedError(
@@ -101,13 +101,7 @@ def ripley(
 
     # Get cluster-specific analysis if requested
     if cluster_key is not None:
-        clusters = adata.obs[cluster_key]
-        if hasattr(clusters, "cat"):
-            categories = clusters.cat.categories.tolist()
-            cluster_idx = clusters.cat.codes.values
-        else:
-            categories = sorted(clusters.unique())
-            cluster_idx = np.array([categories.index(c) for c in clusters])
+        categories, cluster_idx = get_cluster_codes(adata, cluster_key)
 
         results = {}
         for cat_idx, cat in enumerate(categories):

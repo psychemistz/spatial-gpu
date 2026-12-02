@@ -66,6 +66,27 @@ def get_spatial_coords(
     )
 
 
+def get_cluster_codes(adata: ad.AnnData, cluster_key: str) -> tuple[list, NDArray]:
+    """Return (categories, integer codes) for ``adata.obs[cluster_key]``.
+
+    Raises if any label is missing: a -1 code would index out of bounds in
+    the GPU kernels and alias the last category on CPU.
+    """
+    clusters = adata.obs[cluster_key]
+    if clusters.isna().any():
+        raise ValueError(
+            f"adata.obs['{cluster_key}'] has {int(clusters.isna().sum())} "
+            "missing labels; drop or fill them first."
+        )
+    if hasattr(clusters, "cat"):
+        categories = clusters.cat.categories.tolist()
+        cluster_idx = clusters.cat.codes.values
+    else:
+        categories = sorted(clusters.unique())
+        cluster_idx = np.array([categories.index(c) for c in clusters])
+    return categories, cluster_idx
+
+
 def adjacency_to_edge_list(
     adj: sparse.csr_matrix,
     weighted: bool = False,
