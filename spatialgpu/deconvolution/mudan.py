@@ -59,8 +59,7 @@ def _mudan_cluster_python(
     alpha: float,
 ) -> tuple[pd.Series, np.ndarray, np.ndarray]:
     """Pure-Python MUDAN approximation (fallback when R is unavailable)."""
-    from scipy.cluster.hierarchy import fcluster, linkage
-    from scipy.spatial.distance import squareform
+    from scipy.cluster.hierarchy import fcluster
     from sklearn.metrics import silhouette_samples
 
     counts_sp = sparse.csc_matrix(counts, dtype=np.float64)
@@ -82,13 +81,7 @@ def _mudan_cluster_python(
     np.fill_diagonal(dist, 0)
     dist = np.maximum(dist, 0)
 
-    condensed = squareform(dist, checks=False)
-    # R's hclust(method="ward.D") uses raw distances, while scipy's
-    # linkage(method="ward") matches R's "ward.D2" (squared distances).
-    # Square in-place (condensed not reused) then sqrt merge heights.
-    np.square(condensed, out=condensed)
-    Z = linkage(condensed, method="ward")
-    Z[:, 2] = np.sqrt(Z[:, 2])
+    Z = _ward_d_linkage(dist)
 
     cluster_numbers = list(range(2, 10))
     sil_scores = []
@@ -102,6 +95,21 @@ def _mudan_cluster_python(
 
     clustering = fcluster(Z, t=max_n, criterion="maxclust")
     return pd.Series(clustering, dtype=int), ods, gsf
+
+
+def _ward_d_linkage(dist: np.ndarray) -> np.ndarray:
+    """Linkage matrix equivalent to R's ``hclust(as.dist(dist), "ward.D")``."""
+    from scipy.cluster.hierarchy import linkage
+    from scipy.spatial.distance import squareform
+
+    condensed = squareform(dist, checks=False)
+    # R's hclust(method="ward.D") applies the Lance-Williams update to raw
+    # distances; scipy's linkage(method="ward") (= R's "ward.D2") squares its
+    # input first. Feed sqrt(D) so scipy operates on D, then square heights.
+    np.sqrt(condensed, out=condensed)
+    Z = linkage(condensed, method="ward")
+    Z[:, 2] = np.square(Z[:, 2])
+    return Z
 
 
 def _normalize_variance_python(
