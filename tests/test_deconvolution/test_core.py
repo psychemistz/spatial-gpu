@@ -210,3 +210,18 @@ class TestNumericalEquivalence:
         mp = r_validation_data["malProp"]
         assert mp.min().min() >= -1e-10
         assert mp.max().max() <= 1 + 1e-10
+
+
+def test_normalize_level1_alt_fully_malignant_spot_is_zero_not_nan():
+    from spatialgpu.deconvolution.core import _normalize_level1
+
+    spots = np.array(["s0", "s1"])
+    prop = pd.DataFrame(
+        [[1.0, 0.4], [0.0, 0.3], [0.0, 0.1]],
+        index=["Malignant", "CAF", "Endothelial"],
+        columns=spots,
+    )
+    out = _normalize_level1(prop, "deconvWithSC_alt", True, spots)
+    assert not out.isna().any().any()
+    np.testing.assert_allclose(out["s0"].values, [1.0, 0.0, 0.0])
+    np.testing.assert_allclose(out["s1"].values, [0.4, 0.45, 0.15])

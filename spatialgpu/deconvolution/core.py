@@ -833,7 +833,9 @@ def _normalize_level1(
             non_mal = prop_mat_l1.iloc[1:]
             non_mal_sums = non_mal.sum(axis=0)
             non_mal_norm = non_mal / non_mal_sums * (1 - prop_mat_l1.iloc[0])
-            prop_mat_l1.iloc[1:] = non_mal_norm
+            # Fully malignant spots have all-zero non-malignant rows (0/0);
+            # their non-malignant fractions are 0, not NaN.
+            prop_mat_l1.iloc[1:] = non_mal_norm.fillna(0.0)
         elif mode == "deconvWithSC":
             col_sums = prop_mat_l1.sum(axis=0)
             prop_mat_l1 = prop_mat_l1 / col_sums
