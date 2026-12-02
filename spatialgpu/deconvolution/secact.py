@@ -262,6 +262,8 @@ def secact_signaling_patterns(
     common_spots = [s for s in spot_names if s in act.columns and s in expr.columns]
     act_new = act[common_spots]
     expr_new = expr[common_spots]
+    spot_idx = adata.obs_names.get_indexer(common_spots)
+    weights = weights[spot_idx][:, spot_idx]
 
     # Use sparse matmul to avoid dense n×n weight matrix
     if sparse.issparse(weights):
@@ -771,10 +773,12 @@ def secact_signaling_velocity(
     n_spots = len(common_spots)
     act_new = act[common_spots]
     expr_new = expr[common_spots]
+    spot_idx = adata.obs_names.get_indexer(common_spots)
 
     # 2. Spatial weights → dense
     _backend = _get_backend()
     weights = cal_weights(adata, radius=radius, sigma=sigma, diag_as_zero=True)
+    weights = weights[spot_idx][:, spot_idx]
     weights_dense = _densify_weights(weights, is_gpu=_backend.is_gpu_active)
 
     # 3. Gene-weighted matrix: W[i,j] = weights[i,j] * expr[gene,i] * act[gene,j]
@@ -793,7 +797,7 @@ def secact_signaling_velocity(
             adata.obs["coordinate_x_um"].values,
             adata.obs["coordinate_y_um"].values,
         ]
-    )[:n_spots]
+    )[spot_idx]
 
     arrow_df = _compute_velocity_arrows(weights_new, coords, n_spots, signal_mode)
     arrow_df = _normalize_arrows(arrow_df)
