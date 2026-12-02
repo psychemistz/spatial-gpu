@@ -590,7 +590,15 @@ def generate_ref(
     sc_annotation = sc_annotation.copy()
     sc_annotation.index = sc_annotation["cellID"].astype(str).values
 
-    # Ensure consistent ordering
+    # Ensure consistent ordering: cell_types must follow sc_counts columns
+    count_cells = sc_counts.columns.astype(str)
+    missing = count_cells.difference(sc_annotation.index)
+    if len(missing) > 0:
+        raise ValueError(
+            f"{len(missing)} cells in sc_counts have no annotation, "
+            f"e.g. {list(missing[:3])}."
+        )
+    sc_annotation = sc_annotation.loc[count_cells]
     cell_types = sc_annotation[COL_CELLTYPE].values.astype(str)
 
     gene_names = np.array(sc_counts.index)
