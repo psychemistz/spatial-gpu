@@ -390,9 +390,12 @@ def gpu_cdist(A, B):
         (n, m) CuPy array where entry [i, j] is the Euclidean distance
         between A[i] and B[j].
     """
-    import cupy as cp
+    try:
+        import cupy as cp
 
-    xp = cp.get_array_module(A)
+        xp = cp.get_array_module(A)
+    except ImportError:  # NumPy input on a machine without CuPy
+        xp = np
 
     # ||a - b||^2 = ||a||^2 + ||b||^2 - 2 * a @ b.T
     # This expansion is fast but suffers from catastrophic cancellation for
