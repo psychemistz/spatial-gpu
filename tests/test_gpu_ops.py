@@ -543,3 +543,37 @@ class TestGPUTrustConstr:
         )
 
         np.testing.assert_allclose(X_gpu, X_ref, atol=1e-3)
+
+
+class TestCdistSelfDistance:
+    """gpu_cdist zeroes rounding residue, not entries chosen by memory address.
+
+    Array-module generic, so these also run on NumPy without a GPU.
+    """
+
+    def test_equal_arrays_in_separate_buffers_have_zero_diagonal(self):
+        from spatialgpu.core.gpu_ops import gpu_cdist
+
+        rng = np.random.default_rng(42)
+        A = rng.random((200, 2)) * 1000
+        d = gpu_cdist(A, A.copy())
+        np.testing.assert_array_equal(np.diag(d), 0.0)
+
+    def test_strided_view_sharing_memory_keeps_true_distances(self):
+        from spatialgpu.core.gpu_ops import gpu_cdist
+
+        X = np.arange(10, dtype=np.float64)[:, None] * np.array([[1.0, 0.0]])
+        d = gpu_cdist(X[::2], X)  # same data pointer, different points
+        np.testing.assert_allclose(d, scipy_cdist(X[::2], X), atol=1e-9)
+
+    @skipno_gpu
+    def test_matches_numpy_on_gpu(self):
+        import cupy as cp
+
+        from spatialgpu.core.gpu_ops import gpu_cdist
+
+        rng = np.random.default_rng(1)
+        A = rng.random((300, 2)) * 1000
+        d = cp.asnumpy(gpu_cdist(cp.asarray(A), cp.asarray(A.copy())))
+        np.testing.assert_array_equal(np.diag(d), 0.0)
+        np.testing.assert_allclose(d, scipy_cdist(A, A), atol=1e-6)

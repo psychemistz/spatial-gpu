@@ -392,23 +392,22 @@ def gpu_cdist(A, B):
     """
     import cupy as cp
 
+    xp = cp.get_array_module(A)
+
     # ||a - b||^2 = ||a||^2 + ||b||^2 - 2 * a @ b.T
-    # This expansion is fast but suffers from catastrophic cancellation when
-    # A and B share identical rows (e.g. self-distance).  We clamp negatives
-    # to zero *before* sqrt, but tiny positive residuals (~eps * ||a||^2) can
-    # survive and produce spurious ~1e-8 distances after sqrt.  To fix this
-    # we detect the self-distance case (A is B) and zero the diagonal.
+    # This expansion is fast but suffers from catastrophic cancellation for
+    # (near-)identical rows: residuals of order eps * (||a||^2 + ||b||^2)
+    # survive and become spurious ~1e-8 distances after sqrt. Squared
+    # distances below that rounding level are zeroed.
     A_sq = (A * A).sum(axis=1, keepdims=True)  # (n, 1)
     B_sq = (B * B).sum(axis=1, keepdims=True)  # (m, 1)
     cross = A @ B.T  # (n, m)
-    dist_sq = A_sq + B_sq.T - 2.0 * cross
-    dist_sq = cp.maximum(dist_sq, 0.0)
+    scale = A_sq + B_sq.T
+    dist_sq = scale - 2.0 * cross
+    noise = 16 * xp.finfo(dist_sq.dtype).eps * scale
+    dist_sq = xp.where(dist_sq > noise, dist_sq, 0.0)
 
-    # Zero diagonal for self-distance to avoid floating-point artifacts
-    if A.data.ptr == B.data.ptr:
-        cp.fill_diagonal(dist_sq, 0.0)
-
-    return cp.sqrt(dist_sq)
+    return xp.sqrt(dist_sq)
 
 
 def gpu_bipartite_edge_swap(mat, n_swaps=None, seed=None):
