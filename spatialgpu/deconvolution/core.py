@@ -83,10 +83,11 @@ def deconvolution(
         Number of parallel jobs.
     solver : str
         Optimization solver for constrained deconvolution.
-        "auto" (default): NNLS for Level 1, constrOptim for Level 2 (on GPU,
-        a batched approximate QP solver replaces constrOptim).
-        "r_compat": constrOptim for all levels (matches R exactly, slower;
-        always runs on CPU).
+        "auto" (default): NNLS for Level 1; Level 2 QP solved exactly by a
+        batched interior-point method (same results on CPU and GPU).
+        "r_compat": R's constrOptim for all levels (reproduces R, slower;
+        always runs on CPU). Its Nelder-Mead search can stop short of the
+        optimum, so Level-2 fractions may differ from "auto" by ~0.1.
         "fast": NNLS/trust-constr for all levels (fastest).
 
     Returns
@@ -1151,16 +1152,17 @@ def _solve_constrained_batch(
     Parameters
     ----------
     solver : str
-        "auto" (default): NNLS for ppmin=0, constrOptim for ppmin>0.
-        "r_compat": Use constrOptim for all levels (matches R exactly, slower).
+        "auto" (default): NNLS for ppmin=0; for ppmin>0 the QP is solved
+        exactly (batched interior point, identical on CPU and GPU).
+        "r_compat": R's constrOptim for all levels (reproduces R, slower; its
+        Nelder-Mead search can stop short of the optimum). Always CPU.
         "fast": Always use NNLS/trust-constr (fastest, lower R concordance).
     """
     has_lower_bound = np.any(pp_min_arr > 1e-10)
 
     if solver == "r_compat":
-        # Exact constrOptim on CPU even when a GPU is active
         return _solve_constr_optim(
-            A, B, n_cell, theta_sum, pp_min_arr, pp_max_arr, n_jobs, use_gpu=False
+            A, B, n_cell, theta_sum, pp_min_arr, pp_max_arr, n_jobs
         )
     elif solver == "fast":
         if has_lower_bound:
@@ -1170,10 +1172,125 @@ def _solve_constrained_batch(
         return _solve_nnls(A, B, n_cell, theta_sum, pp_max_arr, n_jobs)
     else:  # auto
         if has_lower_bound:
-            return _solve_constr_optim(
-                A, B, n_cell, theta_sum, pp_min_arr, pp_max_arr, n_jobs
-            )
+            return _solve_qp_exact(A, B, n_cell, theta_sum, pp_min_arr, pp_max_arr)
         return _solve_nnls(A, B, n_cell, theta_sum, pp_max_arr, n_jobs)
+
+
+def _solve_qp_exact(
+    A: np.ndarray,
+    B: np.ndarray,
+    n_cell: int,
+    theta_sum: np.ndarray,
+    pp_min_arr: np.ndarray,
+    pp_max_arr: np.ndarray,
+    chunk_size: int = 4096,
+) -> np.ndarray:
+    """Two-pass constrained least squares (as in R) with exact QP solves.
+
+    Pass 1 minimises ||A x - b||^2, pass 2 the same weighted by
+    1/(A x1 + 1), each subject to x >= 0 and ppmin <= sum(x) <= ppmax.
+    All spots are solved together by ``_qp_box_sum_ipm`` on the GPU when
+    active, else with NumPy (same algorithm).
+    """
+    from spatialgpu.core.backend import get_backend
+
+    if get_backend().is_gpu_active:
+        import cupy as xp
+    else:
+        xp = np
+
+    n_spots = B.shape[1]
+    X = np.empty((n_cell, n_spots))
+    degenerate = theta_sum <= 0.01
+    X[:, degenerate] = np.maximum(theta_sum[degenerate], 0) / n_cell
+    todo = np.flatnonzero(~degenerate)
+
+    A_x = xp.asarray(A, dtype=xp.float64)
+    AtA = A_x.T @ A_x
+    for start in range(0, len(todo), chunk_size):
+        idx = todo[start : start + chunk_size]
+        B_x = xp.asarray(B[:, idx], dtype=xp.float64)
+        lo = xp.asarray(pp_min_arr[idx], dtype=xp.float64)
+        hi = xp.asarray(pp_max_arr[idx], dtype=xp.float64)
+        n = len(idx)
+
+        Q = xp.broadcast_to(AtA, (n, n_cell, n_cell))
+        x1 = _qp_box_sum_ipm(Q, -(A_x.T @ B_x).T, lo, hi, xp)
+
+        w = 1.0 / (A_x @ x1.T + 1.0)  # (genes, n)
+        Aw = A_x.T[None, :, :] * w.T[:, None, :]  # (n, k, genes)
+        Qw = Aw @ A_x
+        cw = -xp.einsum("nkg,gn->nk", Aw, B_x)
+        x2 = _qp_box_sum_ipm(Qw, cw, lo, hi, xp)
+
+        X[:, idx] = (xp.asnumpy(x2) if xp is not np else x2).T
+    return X
+
+
+def _qp_box_sum_ipm(Q, c, lo, hi, xp=np, n_iter=80, tol=1e-12):
+    """Solve min 0.5 x'Qx + c'x  s.t.  x >= 0, lo <= sum(x) <= hi, batched.
+
+    Mehrotra predictor-corrector interior-point method on all problems at
+    once (Q: (n, k, k), c: (n, k), lo/hi: (n,)) with a fixed iteration count
+    and no host synchronisation, so the same code runs on NumPy and CuPy.
+    The constraints are G x <= h with G = [-I; 1'; -1'], h = [0; hi; -lo].
+    """
+    n, k = c.shape
+    # Per-problem scaling: the solution is unchanged, conditioning improves
+    scale = xp.trace(Q, axis1=1, axis2=2) / k
+    scale = xp.where(scale > 0, scale, 1.0)
+    Q = Q / scale[:, None, None]
+    c = c / scale[:, None]
+    h = xp.concatenate([xp.zeros((n, k)), hi[:, None], -lo[:, None]], axis=1)
+
+    def G(v):  # (n, k) -> (n, k+2)
+        sv = v.sum(axis=1, keepdims=True)
+        return xp.concatenate([-v, sv, -sv], axis=1)
+
+    def Gt(u):  # (n, k+2) -> (n, k)
+        return -u[:, :k] + (u[:, k] - u[:, k + 1])[:, None]
+
+    eye = xp.eye(k)
+    ones = xp.ones((k, k))
+
+    x = ((lo + hi) / (2 * k))[:, None] * xp.ones((n, k))
+    s = h - G(x)
+    s = xp.maximum(s, 1e-8)
+    z = xp.ones_like(s)
+    m = k + 2
+
+    def step_len(v, dv):
+        ratio = xp.where(dv < 0, -v / xp.where(dv < 0, dv, -1.0), xp.inf)
+        return xp.minimum(1.0, ratio.min(axis=1))
+
+    for _ in range(n_iter):
+        rd = xp.einsum("nij,nj->ni", Q, x) + c + Gt(z)
+        rp = G(x) + s - h
+        mu = (s * z).sum(axis=1) / m
+        done = (mu < tol) & (xp.abs(rp).max(axis=1) < 1e-10)
+
+        w = z / s
+        M = Q + w[:, :k, None] * eye + (w[:, k] + w[:, k + 1])[:, None, None] * ones
+
+        def newton(rc, rd=rd, rp=rp, w=w, M=M, s=s, z=z):
+            rhs = -rd - Gt(w * rp - rc / s)
+            dx = xp.linalg.solve(M, rhs[:, :, None])[:, :, 0]
+            dz = w * (G(dx) + rp) - rc / s
+            ds = (-rc - s * dz) / z
+            return dx, ds, dz
+
+        dx, ds, dz = newton(s * z)
+        a = xp.minimum(step_len(s, ds), step_len(z, dz))
+        mu_aff = ((s + a[:, None] * ds) * (z + a[:, None] * dz)).sum(axis=1) / m
+        sigma = (mu_aff / xp.where(mu > 0, mu, 1.0)) ** 3
+        dx, ds, dz = newton(s * z + ds * dz - (sigma * mu)[:, None])
+        a = 0.99 * xp.minimum(step_len(s, ds), step_len(z, dz))
+        a = xp.where(done, 0.0, a)[:, None]
+        x = x + a * dx
+        s = s + a * ds
+        z = z + a * dz
+
+    return xp.maximum(x, 0.0)
 
 
 def _solve_nnls(
@@ -1285,21 +1402,12 @@ def _solve_constr_optim(
     pp_min_arr: np.ndarray,
     pp_max_arr: np.ndarray,
     n_jobs: int = 1,
-    use_gpu: bool = True,
 ) -> np.ndarray:
     """R-compatible solver using constrOptim (Nelder-Mead + log-barrier).
 
     Matches R's stats::constrOptim(grad=NULL) for Level 2 deconvolution.
-    Two-pass: unweighted LS, then weighted by 1/(fitted + 1).
-    With ``use_gpu`` and an active GPU, the batched projected-gradient GPU
-    solver is used instead (approximate, not constrOptim).
+    Two-pass: unweighted LS, then weighted by 1/(fitted + 1). Runs on CPU.
     """
-    from spatialgpu.core.backend import get_backend
-
-    backend = get_backend()
-    if use_gpu and backend.is_gpu_active:
-        return _solve_trust_constr_gpu(A, B, n_cell, theta_sum, pp_min_arr, pp_max_arr)
-
     from joblib import Parallel, delayed
 
     from spatialgpu.deconvolution.constr_optim import constr_optim
