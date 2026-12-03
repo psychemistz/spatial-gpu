@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "GPU-accelerated spatial omics analysis framework compatible with scverse ecosystem"
 readme = "README.md"
 license = "BSD-3-Clause"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [
     { name = "Spatial-GPU Contributors" }
 ]
@@ -27,7 +27,6 @@ classifiers = [
     "License :: OSI Approved :: BSD License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -104,7 +103,7 @@ packages = ["spatialgpu"]
 
 [tool.black]
 line-length = 88
-target-version = ["py39", "py310", "py311", "py312"]
+target-version = ["py310", "py311", "py312"]
 
 [tool.ruff]
 line-length = 88
@@ -125,10 +124,11 @@ ignore = [
     "UP007", # Use X | Y for union types (needs Python 3.10+)
     "UP035", # Import from collections.abc (keep typing for compatibility)
     "UP045", # Use X | None for Optional (needs Python 3.10+)
+    "B905",  # zip() without strict= (enabled by the 3.10 floor; not audited yet)
 ]
 
 [tool.mypy]
-python_version = "3.9"
+python_version = "3.10"
 warn_return_any = true
 warn_unused_configs = true
 ignore_missing_imports = true
