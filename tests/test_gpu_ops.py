@@ -403,6 +403,30 @@ class TestGPUBipartiteEdgeSwap:
         ), f"Edge count changed: {n_edges_before} -> {n_edges_after}"
 
 
+class TestBatchedEdgeSwapGPU:
+    """bipartite_edge_swap_batch on CuPy (CPU behaviour is in test_interaction)."""
+
+    @skipno_gpu
+    def test_degrees_preserved_and_rewired_on_gpu(self):
+        import cupy as cp
+
+        from spatialgpu.core.gpu_ops import bipartite_edge_swap_batch
+
+        rng = np.random.default_rng(0)
+        mat = (rng.random((40, 50)) > 0.9).astype(np.int32)
+        edges_l, perm_r = bipartite_edge_swap_batch(mat, n_perm=300, seed=1, xp=cp)
+        assert isinstance(perm_r, np.ndarray) and perm_r.shape == (300, mat.sum())
+        kept = []
+        for p in range(300):
+            m = np.zeros_like(mat)
+            np.add.at(m, (edges_l, perm_r[p]), 1)
+            assert m.max() == 1
+            np.testing.assert_array_equal(m.sum(1), mat.sum(1))
+            np.testing.assert_array_equal(m.sum(0), mat.sum(0))
+            kept.append((m * mat).sum() / mat.sum())
+        assert np.mean(kept) < 0.6
+
+
 class TestGPUTrustConstr:
     """Tests for gpu_solve_qp and gpu_solve_qp_batch vs scipy trust-constr."""
 

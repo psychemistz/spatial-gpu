@@ -333,7 +333,7 @@ def _case_cci_lr_network_score(mp, _dir, deconvolved_small):
     import spatialgpu.core.gpu_ops as g
     import spatialgpu.deconvolution as spacet
 
-    spy = _Spy(mp, g, "gpu_bipartite_edge_swap")
+    spy = _Spy(mp, g, "bipartite_edge_swap_batch")
     spacet.cci_lr_network_score(deconvolved_small.copy())
     return [spy]
 

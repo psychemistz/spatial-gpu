@@ -493,6 +493,86 @@ def gpu_bipartite_edge_swap(mat, n_swaps=None, seed=None):
     return mat
 
 
+def bipartite_edge_swap_batch(mat, n_perm, seed=None, xp=None, chunk_size=250):
+    """
+    Many independent degree-preserving bipartite edge swaps at once.
+
+    Each permutation runs the same chain as ``_bipartite_edge_swap`` in
+    ``spatialgpu.deconvolution.interaction`` (``5 * n_edges`` attempts on two
+    random edges, swapped when both endpoints differ and neither new edge
+    exists). Permutations are independent, so every step makes one attempt
+    in all permutations of a chunk with a few vectorized ops and no host
+    synchronisation; this is what makes the GPU path fast.
+
+    Parameters
+    ----------
+    mat : array-like
+        Binary adjacency matrix (n_ligands, n_receptors), on host.
+    n_perm : int
+        Number of permuted networks.
+    seed : int, optional
+        Random seed (reproducible for a given ``xp`` and ``chunk_size``).
+    xp : module, optional
+        ``cupy`` (default when importable) or ``numpy``.
+    chunk_size : int
+        Permutations processed together; bounds the
+        ``chunk_size * n_ligands * n_receptors`` bytes of working memory.
+
+    Returns
+    -------
+    edges_l : numpy.ndarray
+        (n_edges,) ligand index of each edge; unchanged by swaps.
+    perm_r : numpy.ndarray
+        (n_perm, n_edges) receptor index of each edge in each permutation.
+    """
+    if xp is None:
+        import cupy as xp
+
+    mat = np.asarray(mat)
+    edges_l, edges_r = np.nonzero(mat == 1)
+    n_edges = int(edges_l.size)
+    n_l, n_r = mat.shape
+    if n_edges < 2:
+        return edges_l, np.tile(edges_r, (n_perm, 1))
+
+    n_swaps = 5 * n_edges
+    rs = xp.random.RandomState(seed)
+    lig = xp.asarray(edges_l)
+    out = []
+    for start in range(0, n_perm, chunk_size):
+        p = min(chunk_size, n_perm - start)
+        ar = xp.arange(p)
+        adj = xp.zeros((p, n_l, n_r), dtype=xp.int8)
+        adj[:, lig, xp.asarray(edges_r)] = 1
+        rec = xp.tile(xp.asarray(edges_r), (p, 1))
+        for block in range(0, n_swaps, 1024):
+            picks = rs.randint(0, n_edges, size=(min(1024, n_swaps - block), p, 2))
+            for step in range(picks.shape[0]):
+                i1, i2 = picks[step, :, 0], picks[step, :, 1]
+                l1, l2 = lig[i1], lig[i2]
+                r1, r2 = rec[ar, i1], rec[ar, i2]
+                old_12 = adj[ar, l1, r2]
+                old_21 = adj[ar, l2, r1]
+                ok = (
+                    (i1 != i2) & (l1 != l2) & (r1 != r2) & (old_12 == 0) & (old_21 == 0)
+                )
+                # Unconditional writes keep this sync-free: rejected attempts
+                # write back the values just read ((l1,r1) and (l2,r2) are
+                # edges, so 1).
+                adj[ar, l1, r1] = xp.where(ok, 0, 1).astype(xp.int8)
+                adj[ar, l2, r2] = xp.where(ok, 0, 1).astype(xp.int8)
+                adj[ar, l1, r2] = xp.where(ok, 1, old_12).astype(xp.int8)
+                adj[ar, l2, r1] = xp.where(ok, 1, old_21).astype(xp.int8)
+                rec[ar, i1] = xp.where(ok, r2, r1)
+                rec[ar, i2] = xp.where(ok, r1, r2)
+        out.append(rec)
+
+    perm_r = xp.concatenate(out)
+    if xp is not np:
+        perm_r = xp.asnumpy(perm_r)
+    return edges_l, perm_r
+
+
 def gpu_nmf(V, n_components, seed=None, max_iter=500, tol=1e-4):
     """
     Non-negative Matrix Factorization using multiplicative update rules on GPU.
