@@ -492,7 +492,9 @@ def gpu_bipartite_edge_swap(mat, n_swaps=None, seed=None):
     return mat
 
 
-def bipartite_edge_swap_batch(mat, n_perm, seed=None, xp=None, chunk_size=250):
+def bipartite_edge_swap_batch(
+    mat, n_perm, seed=None, xp=None, chunk_size=None, max_bytes=1 << 30
+):
     """
     Many independent degree-preserving bipartite edge swaps at once.
 
@@ -513,9 +515,12 @@ def bipartite_edge_swap_batch(mat, n_perm, seed=None, xp=None, chunk_size=250):
         Random seed (reproducible for a given ``xp`` and ``chunk_size``).
     xp : module, optional
         ``cupy`` (default when importable) or ``numpy``.
-    chunk_size : int
-        Permutations processed together; bounds the
-        ``chunk_size * n_ligands * n_receptors`` bytes of working memory.
+    chunk_size : int, optional
+        Permutations processed together (``chunk_size * n_ligands *
+        n_receptors`` bytes of adjacency). Default: as many as fit in
+        ``max_bytes``; fewer chunks mean fewer kernel launches.
+    max_bytes : int
+        Memory budget for the default ``chunk_size``.
 
     Returns
     -------
@@ -535,6 +540,8 @@ def bipartite_edge_swap_batch(mat, n_perm, seed=None, xp=None, chunk_size=250):
         return edges_l, np.tile(edges_r, (n_perm, 1))
 
     n_swaps = 5 * n_edges
+    if chunk_size is None:
+        chunk_size = max(1, min(n_perm, max_bytes // (n_l * n_r)))
     rs = xp.random.RandomState(seed)
     lig = xp.asarray(edges_l)
     out = []
