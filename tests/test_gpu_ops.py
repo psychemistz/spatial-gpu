@@ -264,7 +264,7 @@ class TestGPUNMF:
 
     @skipno_gpu
     def test_reconstruction(self):
-        """Reconstruction error should be less than 0.5 relative to ||V||."""
+        """Reconstruction error within 5% of the best possible rank-5 error."""
         import cupy as cp
 
         from spatialgpu.core.gpu_ops import gpu_nmf
@@ -279,7 +279,12 @@ class TestGPUNMF:
         err = np.linalg.norm(V_np - reconstruction)
         rel_err = err / np.linalg.norm(V_np)
 
-        assert rel_err < 0.5, f"Relative reconstruction error {rel_err:.4f} >= 0.5"
+        # No rank-5 factorisation beats the truncated SVD (~0.53 for this V)
+        s = np.linalg.svd(V_np, compute_uv=False)
+        best = np.sqrt((s[5:] ** 2).sum()) / np.linalg.norm(V_np)
+        assert (
+            rel_err < 1.05 * best
+        ), f"rel err {rel_err:.4f} vs rank-5 optimum {best:.4f}"
 
     @skipno_gpu
     def test_matches_sklearn(self):
