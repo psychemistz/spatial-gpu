@@ -344,7 +344,22 @@ def _case_distance_to_interface(mp, _dir, deconvolved_small):
 
     spy = _Spy(mp, g, "gpu_cdist")
     adata = spacet.identify_interface(deconvolved_small.copy())
+    # distance_to_interface only proceeds for a pair that cci_cell_type_pair
+    # called interacting; provide that state directly (stroma spots labelled
+    # Both / single type) so the test does not depend on the LR permutations.
+    cci = adata.uns["spacet"]["CCI"]
+    spots = adata.uns["spacet"]["deconvolution"]["propMat"].columns
+    stroma = cci["interface"].loc["Interface", spots] == "Stroma"
+    labels = np.array(["Both", "CAF", "Macrophage"])[np.arange(len(spots)) % 3]
+    groups = pd.Series(np.where(stroma, labels, None), index=spots, dtype=object)
+    cci["interaction"] = {
+        "groupMat": pd.DataFrame(
+            [groups.values], index=["CAF_Macrophage"], columns=spots
+        ),
+        "testRes": pd.DataFrame({"Interaction": [True]}, index=["CAF_Macrophage"]),
+    }
     spacet.distance_to_interface(adata, ["CAF", "Macrophage"], n_permutation=50)
+    assert "CAF_Macrophage" in cci["distance_to_interface"]
     return [spy]
 
 
