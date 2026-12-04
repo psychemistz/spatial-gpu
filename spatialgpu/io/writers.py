@@ -7,6 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pandas as pd
 
 if TYPE_CHECKING:
@@ -118,14 +119,16 @@ def export_to_spatialdata(
     spatial_key
         Key for spatial coordinates.
     image
-        Optional image to include.
+        Optional image, shape (y, x) or (c, y, x).
     masks
-        Optional segmentation masks.
+        Optional segmentation masks (integer labels), shape (y, x).
 
     Returns
     -------
     SpatialData
-        SpatialData object.
+        SpatialData object with table "table". With coordinates, cells are
+        point shapes "cells" (radius 1 coordinate unit) annotated by the
+        table; optional image "image" and labels "masks".
 
     Examples
     --------
@@ -142,41 +145,42 @@ def export_to_spatialdata(
     import geopandas as gpd
     from shapely.geometry import Point
 
-    # Create shapes from coordinates
+    shapes, tables, images, labels = {}, {}, {}, {}
+
+    # Copy so the caller's obs is not modified by the annotation columns
+    table = adata.copy()
     if spatial_key in adata.obsm:
-        coords = adata.obsm[spatial_key]
-        points = [Point(x, y) for x, y in coords[:, :2]]
-        shapes = gpd.GeoDataFrame(
-            {"cell_id": adata.obs_names},
-            geometry=points,
+        # Cells as point shapes. ShapesModel requires a radius for points;
+        # 1 coordinate unit is used (no spot size is known here).
+        coords = np.asarray(adata.obsm[spatial_key])[:, :2]
+        shapes["cells"] = ShapesModel.parse(
+            gpd.GeoDataFrame(
+                {"radius": np.ones(len(coords))},
+                geometry=[Point(x, y) for x, y in coords],
+                index=pd.Index(adata.obs_names, name="cell_id"),
+            )
+        )
+        # Link each table row to its shape: region names the element,
+        # instance_key matches the shapes index
+        table.obs["region"] = pd.Categorical(["cells"] * table.n_obs)
+        table.obs["cell_id"] = adata.obs_names.to_numpy()
+        tables["table"] = TableModel.parse(
+            table, region="cells", region_key="region", instance_key="cell_id"
         )
     else:
-        shapes = None
+        tables["table"] = TableModel.parse(table)
 
-    # Build SpatialData
-    elements = {}
-
-    if shapes is not None:
-        elements["cells"] = ShapesModel.parse(shapes)
-
-    # Add table
-    elements["table"] = TableModel.parse(
-        adata,
-        region="cells",
-        region_key="cell_id",
-        instance_key="cell_id",
-    )
-
-    # Add image if provided
     if image is not None:
         from spatialdata.models import Image2DModel
 
-        elements["image"] = Image2DModel.parse(image)
+        img = np.asarray(image)
+        if img.ndim == 2:  # (y, x) -> (c, y, x)
+            img = img[np.newaxis]
+        images["image"] = Image2DModel.parse(img, dims=("c", "y", "x"))
 
-    # Add masks if provided
     if masks is not None:
         from spatialdata.models import Labels2DModel
 
-        elements["masks"] = Labels2DModel.parse(masks)
+        labels["masks"] = Labels2DModel.parse(np.asarray(masks), dims=("y", "x"))
 
-    return sd.SpatialData(**elements)
+    return sd.SpatialData(shapes=shapes, tables=tables, images=images, labels=labels)
