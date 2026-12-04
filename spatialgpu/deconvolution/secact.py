@@ -478,6 +478,12 @@ def secact_pattern_genes(
         raise ValueError("Run secact_signaling_patterns() first.")
 
     weight_W = secact_out[KEY_PATTERN]["weight_W"].copy()
+    k = weight_W.shape[1]
+    if not 1 <= n <= k:
+        # n is 1-based; n=0 would silently index the last pattern
+        raise ValueError(
+            f"n must be between 1 and {k} (patterns are 1-based), got {n}."
+        )
     n_idx = n - 1  # convert to 0-based
 
     # R logic: double non-target columns, keep rows where target is max

@@ -383,6 +383,21 @@ class TestSurvivalData:
         assert len(result["high"]) + len(result["low"]) == 50
 
 
+class TestPatternGenesBounds:
+    """M9: pattern numbers are 1-based; out-of-range n must raise."""
+
+    @pytest.mark.parametrize("n", [0, -1, 3])
+    def test_out_of_range_raises(self, mock_adata_secact, n):
+        W = pd.DataFrame(
+            [[0.5, 0.1], [0.2, 0.8], [0.7, 0.3]],
+            index=["TGFB1", "IL6", "VEGFA"],
+            columns=["1", "2"],
+        )
+        mock_adata_secact.uns["spacet"]["SecAct_output"]["pattern"] = {"weight_W": W}
+        with pytest.raises(ValueError, match="between 1 and 2"):
+            secact_pattern_genes(mock_adata_secact, n=n)
+
+
 class TestSurvivalDataMissing:
     """M4: samples with NaN activity are in neither group (like coxph's dropna)."""
 
