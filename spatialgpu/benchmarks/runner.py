@@ -132,7 +132,7 @@ def benchmark(
             backend.clear_memory()
             import cupy as cp
 
-            cp.cuda.Stream.null.synchronize()
+            cp.cuda.Device().synchronize()  # all streams, not just the default
 
         start = time.perf_counter()
         _ = func(*args, **kwargs)
@@ -140,7 +140,7 @@ def benchmark(
         if backend.is_gpu_active:
             import cupy as cp
 
-            cp.cuda.Stream.null.synchronize()
+            cp.cuda.Device().synchronize()  # all streams, not just the default
 
         end = time.perf_counter()
         times.append(end - start)
@@ -209,23 +209,13 @@ def compare_backends(
         name = func.__name__
 
     results = {}
+    # Restore the caller's backend afterwards, also when func raises
+    was_gpu = get_backend().is_gpu_active
+    try:
 
-    # CPU benchmark
-    set_backend("cpu")
-    results["cpu"] = benchmark(
-        func,
-        *args,
-        n_runs=n_runs,
-        warmup=warmup,
-        name=name,
-        **kwargs,
-    )
-
-    # GPU benchmark (if available)
-    backend = get_backend()
-    if backend.is_gpu_available:
-        set_backend("gpu")
-        results["gpu"] = benchmark(
+        # CPU benchmark
+        set_backend("cpu")
+        results["cpu"] = benchmark(
             func,
             *args,
             n_runs=n_runs,
@@ -234,11 +224,27 @@ def compare_backends(
             **kwargs,
         )
 
-        # Calculate speedup
-        results["speedup"] = results["cpu"].mean_time / results["gpu"].mean_time
-        results["gpu"].metadata["speedup_vs"] = {"cpu": results["speedup"]}
-    else:
-        results["speedup"] = 1.0
+        # GPU benchmark (if available)
+        backend = get_backend()
+        if backend.is_gpu_available:
+            set_backend("gpu")
+            results["gpu"] = benchmark(
+                func,
+                *args,
+                n_runs=n_runs,
+                warmup=warmup,
+                name=name,
+                **kwargs,
+            )
+
+            # Calculate speedup
+            results["speedup"] = results["cpu"].mean_time / results["gpu"].mean_time
+            results["gpu"].metadata["speedup_vs"] = {"cpu": results["speedup"]}
+        else:
+            results["speedup"] = 1.0
+
+    finally:
+        set_backend("gpu" if was_gpu else "cpu")
 
     return results
 
