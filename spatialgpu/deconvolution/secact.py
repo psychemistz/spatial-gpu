@@ -200,6 +200,72 @@ def secact_inference(
 # ---------------------------------------------------------------------------
 
 
+def _sp_correlation_filter(
+    act_new: pd.DataFrame,
+    expr_aggr: pd.DataFrame,
+    vectorized: bool = False,
+    xp=np,
+) -> pd.DataFrame:
+    """Spearman r/p of activity vs neighbour-aggregated expression, per protein.
+
+    Returns a DataFrame indexed like ``act_new`` with columns r, p, padj.
+    Proteins without an expression row, or with a constant row (r undefined),
+    get NaN and are left out of the BH family, as scipy.stats.spearmanr does.
+
+    ``vectorized=False`` loops scipy.stats.spearmanr (the reference).
+    ``vectorized=True`` ranks all rows at once with ``xp`` (NumPy or CuPy).
+    """
+    common = [g for g in act_new.index if g in expr_aggr.index]
+    r = pd.Series(np.nan, index=act_new.index)
+    p = pd.Series(np.nan, index=act_new.index)
+
+    if common and not vectorized:
+        for gene in common:
+            r[gene], p[gene] = stats.spearmanr(
+                act_new.loc[gene].values, expr_aggr.loc[gene].values
+            )
+    elif common:
+        if xp is np:
+            from scipy.stats import rankdata
+
+            def _rank(a):
+                return rankdata(a, method="average", axis=1)
+
+        else:
+            from spatialgpu.core.gpu_ops import gpu_rankdata
+
+            def _rank(a):
+                return gpu_rankdata(a, method="average", axis=1)
+
+        a = _rank(xp.asarray(act_new.loc[common].values, dtype=xp.float64))
+        e = _rank(xp.asarray(expr_aggr.loc[common].values, dtype=xp.float64))
+        a = a - a.mean(axis=1, keepdims=True)
+        e = e - e.mean(axis=1, keepdims=True)
+        num = (a * e).sum(axis=1)
+        den = xp.sqrt((a**2).sum(axis=1) * (e**2).sum(axis=1))
+        # A constant row has no defined correlation: NaN (as scipy gives),
+        # which also keeps it out of the BH family. r=0 would add a p=1 test.
+        r_vals = xp.where(den == 0, xp.nan, num / xp.where(den == 0, 1.0, den))
+        r_vals = r_vals.get() if xp is not np else r_vals
+        n_obs = a.shape[1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t_vals = r_vals * np.sqrt((n_obs - 2) / (1 - r_vals**2 + 1e-300))
+        r[common] = r_vals
+        p[common] = 2 * stats.t.sf(np.abs(t_vals), df=n_obs - 2)
+
+    corr_df = pd.DataFrame({"r": r, "p": p})
+    padj = np.full(len(corr_df), np.nan)
+    valid = ~corr_df["p"].isna()
+    if valid.any():
+        from statsmodels.stats.multitest import multipletests
+
+        _, padj[valid.values], _, _ = multipletests(
+            corr_df.loc[valid, "p"].values, method="fdr_bh"
+        )
+    corr_df["padj"] = padj
+    return corr_df
+
+
 def secact_signaling_patterns(
     adata: ad.AnnData,
     k: int | list[int] = 3,
@@ -279,65 +345,16 @@ def secact_signaling_patterns(
         expr_new_aggr, index=expr_new.index, columns=common_spots
     )
 
-    # Spearman correlation for each secreted protein
+    # Spearman correlation for each secreted protein (vectorized on GPU)
     from spatialgpu.core.backend import get_backend as _get_backend
 
     _backend = _get_backend()
-
     if _backend.is_gpu_active:
         import cupy as cp
 
-        from spatialgpu.core.gpu_ops import gpu_rankdata
-
-        # Vectorized Spearman for all genes at once
-        _common_genes = [g for g in act_new.index if g in expr_new_aggr.index]
-        _other_genes = [g for g in act_new.index if g not in expr_new_aggr.index]
-
-        if _common_genes:
-            _act_vals = cp.asarray(act_new.loc[_common_genes].values)
-            _exp_vals = cp.asarray(expr_new_aggr.loc[_common_genes].values)
-            _act_ranked = gpu_rankdata(_act_vals, method="average", axis=1)
-            _exp_ranked = gpu_rankdata(_exp_vals, method="average", axis=1)
-            _act_c = _act_ranked - _act_ranked.mean(axis=1, keepdims=True)
-            _exp_c = _exp_ranked - _exp_ranked.mean(axis=1, keepdims=True)
-            _num = (_act_c * _exp_c).sum(axis=1)
-            _den = cp.sqrt((_act_c**2).sum(axis=1) * (_exp_c**2).sum(axis=1))
-            _den = cp.where(_den == 0, 1.0, _den)
-            _r_vals = cp.asnumpy(_num / _den)
-            _n_obs = _act_vals.shape[1]
-            _t_vals = _r_vals * np.sqrt((_n_obs - 2) / (1 - _r_vals**2 + 1e-300))
-            _p_vals = 2 * stats.t.sf(np.abs(_t_vals), df=_n_obs - 2)
-            corr_data = [
-                {"gene": g, "r": _r_vals[i], "p": _p_vals[i]}
-                for i, g in enumerate(_common_genes)
-            ]
-        else:
-            corr_data = []
-        corr_data.extend([{"gene": g, "r": np.nan, "p": np.nan} for g in _other_genes])
+        corr_df = _sp_correlation_filter(act_new, expr_new_aggr, vectorized=True, xp=cp)
     else:
-        corr_data = []
-        for gene in act_new.index:
-            act_gene = act_new.loc[gene].values
-            if gene in expr_new.index:
-                exp_gene = expr_new_aggr.loc[gene].values
-                r, p = stats.spearmanr(act_gene, exp_gene)
-                corr_data.append({"gene": gene, "r": r, "p": p})
-            else:
-                corr_data.append({"gene": gene, "r": np.nan, "p": np.nan})
-
-    corr_df = pd.DataFrame(corr_data).set_index("gene")
-
-    # BH correction
-    valid_mask = ~corr_df["p"].isna()
-    padj = np.full(len(corr_df), np.nan)
-    if valid_mask.any():
-        from statsmodels.stats.multitest import multipletests
-
-        _, padj_valid, _, _ = multipletests(
-            corr_df.loc[valid_mask, "p"].values, method="fdr_bh"
-        )
-        padj[valid_mask.values] = padj_valid
-    corr_df["padj"] = padj
+        corr_df = _sp_correlation_filter(act_new, expr_new_aggr)
 
     # Filter: r > 0.05 and padj < 0.01
     keep_mask = ~corr_df["r"].isna() & (corr_df["r"] > 0.05) & (corr_df["padj"] < 0.01)
@@ -1083,27 +1100,7 @@ def secact_spatial_ccc(
     if "ccc_SP" in secact_out and secact_out["ccc_SP"] is not None:
         corr_df = secact_out["ccc_SP"]
     else:
-        corr_data = []
-        for gene_name in act_new.index:
-            act_gene = act_new.loc[gene_name].values
-            if gene_name in expr_new.index:
-                exp_gene = expr_new_aggr.loc[gene_name].values
-                r, p = stats.spearmanr(act_gene, exp_gene)
-                corr_data.append({"gene": gene_name, "r": r, "p": p})
-            else:
-                corr_data.append({"gene": gene_name, "r": np.nan, "p": np.nan})
-        corr_df = pd.DataFrame(corr_data).set_index("gene")
-
-        valid_mask = ~corr_df["p"].isna()
-        padj = np.full(len(corr_df), np.nan)
-        if valid_mask.any():
-            from statsmodels.stats.multitest import multipletests
-
-            _, padj_valid, _, _ = multipletests(
-                corr_df.loc[valid_mask, "p"].values, method="fdr_bh"
-            )
-            padj[valid_mask.values] = padj_valid
-        corr_df["padj"] = padj
+        corr_df = _sp_correlation_filter(act_new, expr_new_aggr)
 
     keep_mask = ~corr_df["r"].isna() & (corr_df["r"] > 0.05) & (corr_df["padj"] < 0.01)
     corr_genes = corr_df.index[keep_mask].tolist()

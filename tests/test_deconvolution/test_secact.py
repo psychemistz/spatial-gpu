@@ -439,3 +439,31 @@ class TestSecActVisualization:
     def test_velocity_no_data(self, mock_adata_secact):
         with pytest.raises(ValueError, match="No velocity data"):
             visualize_secact_velocity(mock_adata_secact, gene="NONEXISTENT")
+
+
+class TestSpCorrelationFilter:
+    """H4: the vectorized (GPU) Spearman filter must match scipy + BH."""
+
+    @staticmethod
+    def _data():
+        rng = np.random.default_rng(0)
+        spots = [f"s{i}" for i in range(80)]
+        genes = [f"P{i}" for i in range(40)]
+        act = pd.DataFrame(rng.normal(size=(40, 80)), index=genes, columns=spots)
+        act.iloc[:15] = 0.0  # all-negative z-scores clipped to 0 -> constant rows
+        expr = act * 0.5 + rng.normal(size=(40, 80))
+        expr = expr.drop(index=["P39"])  # a protein with no expression row
+        return act.clip(lower=0), expr
+
+    def test_vectorized_matches_scipy(self):
+        from spatialgpu.deconvolution.secact import _sp_correlation_filter
+
+        act, expr = self._data()
+        exact = _sp_correlation_filter(act, expr, vectorized=False, xp=np)
+        fast = _sp_correlation_filter(act, expr, vectorized=True, xp=np)
+        assert list(fast.index) == list(exact.index) == list(act.index)
+        assert exact.loc["P0":"P14", "r"].isna().all()  # constant -> NaN, not in BH
+        pd.testing.assert_series_equal(fast["r"], exact["r"], rtol=1e-9, atol=1e-12)
+        pd.testing.assert_series_equal(
+            fast["padj"], exact["padj"], rtol=1e-6, atol=1e-12
+        )
