@@ -260,8 +260,11 @@ RUN if [ "$USE_GPU" = "true" ]; then \
 # Install secactpy (secreted protein activity inference)
 RUN pip3 install --no-cache-dir "secactpy>=0.2.3"
 
-# Install spatial-gpu from GitHub
-RUN pip3 install --no-cache-dir git+https://github.com/psychemistz/spatial-gpu.git
+# Install spatial-gpu from the build context (the commit being built), not
+# from GitHub's current main
+COPY pyproject.toml README.md LICENSE /opt/spatial-gpu/
+COPY spatialgpu /opt/spatial-gpu/spatialgpu
+RUN pip3 install --no-cache-dir /opt/spatial-gpu
 
 # Verify Python installation
 ARG USE_GPU
