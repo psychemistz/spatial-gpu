@@ -52,15 +52,10 @@ def read_visium(
     # Use scanpy's built-in reader
     adata = sc.read_visium(path, count_file=count_file, library_id=library_id)
 
-    # Ensure spatial coordinates are in obsm
-    if spatial_key not in adata.obsm:
-        # Try to extract from uns
-        if "spatial" in adata.uns:
-            lib_id = library_id or list(adata.uns["spatial"].keys())[0]
-            if "tissue_positions" in adata.uns["spatial"][lib_id]:
-                coords = adata.uns["spatial"][lib_id]["tissue_positions"]
-                if isinstance(coords, pd.DataFrame):
-                    adata.obsm[spatial_key] = coords[["array_row", "array_col"]].values
+    # scanpy stores pixel coordinates in obsm["spatial"]; expose them under
+    # the requested key
+    if spatial_key not in adata.obsm and "spatial" in adata.obsm:
+        adata.obsm[spatial_key] = adata.obsm["spatial"]
 
     return adata
 

@@ -154,3 +154,20 @@ class TestReadSpatialTables:
         adata = read_spatial_parquet(tmp_path / "counts.parquet")
         assert list(adata.var_names) == ["G1", "G2"]
         np.testing.assert_array_equal(adata.obsm["spatial"][:, 0], [1.0, 2.0, 3.0])
+
+
+class TestReadVisiumSpatialKey:
+    """M12: obsm[spatial_key] is set for any key, from scanpy's obsm['spatial']."""
+
+    @pytest.mark.parametrize("key", ["spatial", "xy"])
+    def test_custom_spatial_key(self, monkeypatch, key):
+        import anndata as ad
+        import scanpy as sc
+
+        from spatialgpu.io import read_visium
+
+        fake = ad.AnnData(X=np.ones((3, 2)))
+        fake.obsm["spatial"] = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+        monkeypatch.setattr(sc, "read_visium", lambda *a, **k: fake.copy())
+        adata = read_visium("unused", spatial_key=key)
+        np.testing.assert_array_equal(adata.obsm[key], fake.obsm["spatial"])
