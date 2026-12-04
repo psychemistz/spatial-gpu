@@ -374,8 +374,17 @@ class TestCoOccurrenceMatchesSquidpy:
         adata.obsm["spatial"] = coords
         return adata
 
+    @pytest.mark.parametrize(
+        "backend",
+        [
+            "cpu",
+            pytest.param(
+                "gpu", marks=pytest.mark.skipif(not _gpu_available(), reason="No GPU")
+            ),
+        ],
+    )
     @pytest.mark.parametrize("interval", [None, [5.0, 50.0, 120.0, 300.0]])
-    def test_matches_squidpy(self, interval):
+    def test_matches_squidpy(self, interval, backend):
         import squidpy as sq
 
         import spatialgpu as sp
@@ -383,7 +392,7 @@ class TestCoOccurrenceMatchesSquidpy:
         adata = self._adata()
         kw = {} if interval is None else {"interval": interval}
         ref_occ, ref_int = sq.gr.co_occurrence(adata, "cluster", copy=True, **kw)
-        sp.set_backend("cpu")
+        sp.set_backend(backend)
         try:
             occ, intervals = sp.graph.co_occurrence(
                 adata, "cluster", copy=True, show_progress=False, **kw
