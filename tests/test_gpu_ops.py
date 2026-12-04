@@ -582,3 +582,30 @@ class TestCdistSelfDistance:
         d = cp.asnumpy(gpu_cdist(cp.asarray(A), cp.asarray(A.copy())))
         np.testing.assert_array_equal(np.diag(d), 0.0)
         np.testing.assert_allclose(d, scipy_cdist(A, A), atol=1e-6)
+
+
+class TestCupySparseConversion:
+    """M17: cupyx sparse matrices are GPU arrays and round-trip through to_cpu."""
+
+    @skipno_gpu
+    def test_round_trip(self):
+        import cupyx.scipy.sparse as cp_sparse
+        from scipy import sparse
+
+        from spatialgpu.core.array_utils import is_gpu_array, to_cpu
+
+        host = sparse.random(30, 20, density=0.2, format="csr", random_state=0)
+        dev = cp_sparse.csr_matrix(host)
+        assert is_gpu_array(dev)
+        back = to_cpu(dev)
+        assert sparse.issparse(back)
+        np.testing.assert_array_equal(back.toarray(), host.toarray())
+        assert to_cpu(dev, dtype=np.float32).dtype == np.float32
+
+    def test_numpy_and_scipy_are_not_gpu(self):
+        from scipy import sparse
+
+        from spatialgpu.core.array_utils import is_gpu_array
+
+        assert not is_gpu_array(np.zeros(3))
+        assert not is_gpu_array(sparse.csr_matrix(np.eye(2)))
