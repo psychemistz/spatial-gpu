@@ -53,9 +53,12 @@ black spatialgpu tests
 # Lint
 ruff check spatialgpu tests
 
-# Type check
+# Type check (advisory: not enforced in CI yet)
 mypy spatialgpu
 ```
+
+`pre-commit install` runs black and ruff on every commit, the same checks
+as the CI lint job (`.pre-commit-config.yaml`).
 
 ### Running Benchmarks
 
