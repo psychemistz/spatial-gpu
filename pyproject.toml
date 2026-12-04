@@ -138,4 +138,5 @@ testpaths = ["tests"]
 addopts = "-v --cov=spatialgpu --cov-report=term-missing"
 markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
+    "network: downloads data over the internet (deselected in CI)",
 ]

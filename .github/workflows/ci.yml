@@ -42,7 +42,7 @@ jobs:
 
       - name: Run tests
         run: |
-          pytest tests/ -v --cov=spatialgpu --cov-report=xml
+          pytest tests/ -v -m "not network" --cov=spatialgpu --cov-report=xml
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
