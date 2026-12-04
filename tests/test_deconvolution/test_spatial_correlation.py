@@ -192,3 +192,81 @@ class TestRbfTripletsOnVisiumGrid:
         W = sparse.csr_matrix((v, (r, c)), shape=W_cpu.shape)
         assert W.nnz == W_cpu.nnz
         assert abs(W - W_cpu).max() < 1e-12
+
+
+class TestMoranValues:
+    """M26: Moran's I equals the textbook formula, not just 'has columns'."""
+
+    @staticmethod
+    def _inputs(seed=0):
+        from scipy import sparse
+
+        rng = np.random.default_rng(seed)
+        n = 25
+        W = sparse.random(n, n, density=0.2, random_state=seed, format="csr")
+        W = W + W.T  # symmetric, non-negative weights
+        X = rng.normal(size=(4, n))
+        X[0] += np.arange(n) * 0.3  # a gene with spatial trend
+        return X, W
+
+    @staticmethod
+    def _textbook_moran(x, y, W):
+        """I = N/W * sum_ij w_ij (x_i - mx)(y_j - my) / sqrt(Sxx Syy)."""
+        n = len(x)
+        Wd = W.toarray()
+        dx, dy = x - x.mean(), y - y.mean()
+        num = sum(Wd[i, j] * dx[i] * dy[j] for i in range(n) for j in range(n))
+        return n / Wd.sum() * num / np.sqrt((dx**2).sum() * (dy**2).sum())
+
+    def test_univariate_matches_formula(self):
+        from spatialgpu.deconvolution.spatial_correlation import (
+            _compute_permutation_moran,
+            _zscore_rows,
+        )
+
+        X, W = self._inputs()
+        z = X.copy()
+        _zscore_rows(z)
+        genes = np.array([f"g{i}" for i in range(4)])
+        res = _compute_permutation_moran(
+            z,
+            W,
+            W.sum(),
+            "univariate",
+            genes,
+            None,
+            {g: i for i, g in enumerate(genes)},
+            20,
+        )
+        for i, g in enumerate(genes):
+            assert res.loc[g, "p.Moran_I"] == pytest.approx(
+                self._textbook_moran(X[i], X[i], W), rel=1e-10
+            )
+
+    def test_bivariate_matches_formula(self):
+        from spatialgpu.deconvolution.spatial_correlation import (
+            _compute_permutation_moran,
+            _zscore_rows,
+        )
+
+        X, W = self._inputs(1)
+        z = X.copy()
+        _zscore_rows(z)
+        genes = np.array([f"g{i}" for i in range(4)])
+        item = pd.DataFrame({"L": ["g0", "g2"], "R": ["g1", "g3"]})
+        res = _compute_permutation_moran(
+            z,
+            W,
+            W.sum(),
+            "bivariate",
+            genes,
+            item,
+            {g: i for i, g in enumerate(genes)},
+            20,
+        )
+        assert res.loc["g0_g1", "p.Moran_I"] == pytest.approx(
+            self._textbook_moran(X[0], X[1], W), rel=1e-10
+        )
+        assert res.loc["g2_g3", "p.Moran_I"] == pytest.approx(
+            self._textbook_moran(X[2], X[3], W), rel=1e-10
+        )
