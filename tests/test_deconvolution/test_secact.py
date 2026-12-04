@@ -470,6 +470,30 @@ class TestSecActVisualization:
         assert isinstance(fig, plt.Figure)
         plt.close(fig)
 
+    def test_velocity_arrow_color(self, mock_adata_secact):
+        """M6: arrow_color is applied to the arrow markers."""
+        from matplotlib.colors import to_rgba
+
+        secact_signaling_velocity(
+            mock_adata_secact, gene="TGFB1", signal_mode="receiving"
+        )
+        fig = visualize_secact_velocity(
+            mock_adata_secact, gene="TGFB1", arrow_color="red"
+        )
+        from matplotlib.collections import PathCollection
+
+        # Arrows are single-point scatters (the colorbar mesh is not a scatter)
+        markers = [
+            pc
+            for ax in fig.axes
+            for pc in ax.collections
+            if isinstance(pc, PathCollection) and len(pc.get_offsets()) == 1
+        ]
+        assert markers, "no arrow markers drawn"
+        red = to_rgba("red")
+        assert all(np.allclose(pc.get_facecolor()[0][:3], red[:3]) for pc in markers)
+        plt.close(fig)
+
     def test_velocity_no_data(self, mock_adata_secact):
         with pytest.raises(ValueError, match="No velocity data"):
             visualize_secact_velocity(mock_adata_secact, gene="NONEXISTENT")
