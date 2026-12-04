@@ -564,3 +564,37 @@ def test_betweenness_reproducible_on_large_graph():
         a, "cluster", score_types=("betweenness",), copy=True
     )
     np.testing.assert_array_equal(r1["betweenness"], r2["betweenness"])
+
+
+def test_ripley_small_categories_give_nan_with_warning():
+    """M15: an empty or single-cell category must not crash ripley."""
+    import anndata as ad
+    import pandas as pd
+
+    import spatialgpu as sp
+
+    rng = np.random.default_rng(0)
+    n = 80
+    a = ad.AnnData(
+        X=np.zeros((n, 1)), obs=pd.DataFrame(index=[f"c{i}" for i in range(n)])
+    )
+    labels = np.array(["A"] * 79 + ["Solo"])
+    a.obs["cluster"] = pd.Categorical(labels, categories=["A", "Solo", "Empty"])
+    a.obsm["spatial"] = rng.uniform(0, 100, (n, 2))
+    with pytest.warns(UserWarning, match="fewer than 2"):
+        out = sp.graph.ripley(
+            a,
+            cluster_key="cluster",
+            mode="L",
+            n_simulations=3,
+            n_radii=5,
+            seed=0,
+            copy=True,
+            show_progress=False,
+        )
+    stats = out["stats"]
+    assert set(stats) == {"A", "Solo", "Empty"}
+    assert np.isfinite(stats["A"]["observed"]).all()
+    for cat in ("Solo", "Empty"):
+        assert np.isnan(stats[cat]["observed"]).all()
+        assert len(stats[cat]["observed"]) == 5

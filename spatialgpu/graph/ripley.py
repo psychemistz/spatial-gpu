@@ -6,6 +6,7 @@ Implements K, L, F, and G functions for spatial point pattern analysis.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal
 
@@ -104,9 +105,22 @@ def ripley(
         categories, cluster_idx = get_cluster_codes(adata, cluster_key)
 
         results = {}
+        too_small = []
         for cat_idx, cat in enumerate(categories):
             mask = cluster_idx == cat_idx
             cat_coords = coords[mask]
+            if len(cat_coords) < 2:
+                # K needs pairs: 0 points crash the bounding box, 1 point
+                # divides by n(n-1) = 0. Report NaN for this category.
+                too_small.append(cat)
+                nan = np.full(len(radii), np.nan)
+                results[cat] = {
+                    "observed": nan,
+                    "simulated_mean": nan.copy(),
+                    "simulated_lo": nan.copy(),
+                    "simulated_hi": nan.copy(),
+                }
+                continue
             cat_results = _compute_ripley(
                 cat_coords,
                 radii,
@@ -118,6 +132,13 @@ def ripley(
                 show_progress,
             )
             results[cat] = cat_results
+        if too_small:
+            warnings.warn(
+                f"Ripley's statistic needs at least 2 cells per category; "
+                f"categories with fewer than 2 get NaN: {too_small}",
+                UserWarning,
+                stacklevel=2,
+            )
     else:
         results = _compute_ripley(
             coords,
