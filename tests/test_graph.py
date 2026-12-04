@@ -417,3 +417,44 @@ class TestCoOccurrenceMatchesSquidpy:
         assert data["occ"].shape == (3, 3, 8) and len(data["interval"]) == 9
         sp.viz.co_occurrence_plot(adata, cluster_key="cluster")
         plt.close("all")
+
+
+class TestCosineTransform:
+    """H7: transform="cosine" = squidpy's cosine similarity of adjacency rows."""
+
+    @staticmethod
+    def _adata(offset=0.0):
+        import anndata as ad
+        import pandas as pd
+
+        rng = np.random.default_rng(0)
+        a = ad.AnnData(
+            X=np.zeros((60, 1)), obs=pd.DataFrame(index=[f"c{i}" for i in range(60)])
+        )
+        a.obsm["spatial"] = rng.uniform(0, 100, (60, 2)) + offset
+        return a
+
+    def test_matches_squidpy_definition(self):
+        from squidpy.gr._build import _transform_a_cosine
+
+        import spatialgpu as sp
+
+        plain = self._adata()
+        sp.graph.spatial_neighbors(plain, n_neighbors=6)
+        cos = self._adata()
+        sp.graph.spatial_neighbors(cos, n_neighbors=6, transform="cosine")
+        expected = _transform_a_cosine(plain.obsp["spatial_connectivities"])
+        got = cos.obsp["spatial_connectivities"]
+        np.testing.assert_allclose(got.toarray(), expected.toarray(), atol=1e-12)
+
+    def test_translation_invariant(self):
+        import spatialgpu as sp
+
+        a, b = self._adata(), self._adata(offset=1000.0)
+        sp.graph.spatial_neighbors(a, n_neighbors=6, transform="cosine")
+        sp.graph.spatial_neighbors(b, n_neighbors=6, transform="cosine")
+        np.testing.assert_allclose(
+            a.obsp["spatial_connectivities"].toarray(),
+            b.obsp["spatial_connectivities"].toarray(),
+            atol=1e-12,
+        )

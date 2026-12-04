@@ -110,7 +110,7 @@ def spatial_neighbors(
     if transform == "spectral":
         connectivities = _spectral_transform(connectivities)
     elif transform == "cosine":
-        connectivities = _cosine_transform(connectivities, coords)
+        connectivities = _cosine_transform(connectivities)
 
     # Store results
     adata.obsp[f"{key_added}_connectivities"] = connectivities
@@ -558,24 +558,12 @@ def _spectral_transform(adj: sparse.csr_matrix) -> sparse.csr_matrix:
     return d_inv_sqrt @ adj @ d_inv_sqrt
 
 
-def _cosine_transform(
-    adj: sparse.csr_matrix,
-    coords: NDArray,
-) -> sparse.csr_matrix:
-    """Apply cosine similarity transformation."""
-    n = coords.shape[0]
+def _cosine_transform(adj: sparse.csr_matrix) -> sparse.csr_matrix:
+    """Cosine similarity between adjacency rows (squidpy's transform="cosine").
 
-    rows, cols = adj.nonzero()
+    Two cells are similar when they share neighbours; coordinates are not
+    used, so the result does not depend on where the tissue sits.
+    """
+    from sklearn.metrics.pairwise import cosine_similarity
 
-    # Vectorized cosine similarity for connected pairs
-    v1 = coords[rows]
-    v2 = coords[cols]
-    dot = np.sum(v1 * v2, axis=1)
-    norms = np.linalg.norm(v1, axis=1) * np.linalg.norm(v2, axis=1)
-    norms = np.maximum(norms, 1e-12)
-    cos_sims = (dot / norms + 1) / 2  # Scale to [0, 1]
-
-    return sparse.csr_matrix(
-        (cos_sims, (rows, cols)),
-        shape=(n, n),
-    )
+    return sparse.csr_matrix(cosine_similarity(adj, dense_output=False))
