@@ -230,3 +230,57 @@ class TestMissingCellsRaise:
             read_spatial_parquet(
                 tmp_path / "counts.parquet", coord_file=tmp_path / "coords.parquet"
             )
+
+
+class TestReadCosmx:
+    """M11: coordinates from the metadata file, background cells dropped."""
+
+    @staticmethod
+    def _write(tmp_path, drop_meta_cell=False):
+        expr = pd.DataFrame(
+            {
+                "fov": [1, 1, 1, 2, 2],
+                "cell_ID": [0, 1, 2, 0, 1],  # cell_ID 0 = background
+                "GeneA": [9, 1, 2, 8, 3],
+                "GeneB": [9, 0, 4, 8, 5],
+            }
+        )
+        meta = pd.DataFrame(
+            {
+                "fov": [1, 1, 2],
+                "cell_ID": [1, 2, 1],
+                "CenterX_global_px": [10.0, 20.0, 30.0],
+                "CenterY_global_px": [11.0, 21.0, 31.0],
+                "Area": [100, 120, 90],
+            }
+        )
+        if drop_meta_cell:
+            meta = meta.iloc[:2]
+        expr.to_csv(tmp_path / "Run1_exprMat_file.csv", index=False)
+        meta.to_csv(tmp_path / "Run1_metadata_file.csv", index=False)
+
+    def test_coordinates_and_ids(self, tmp_path):
+        from spatialgpu.io import read_cosmx
+
+        self._write(tmp_path)
+        adata = read_cosmx(tmp_path)
+        assert list(adata.obs_names) == ["1_1", "1_2", "2_1"]
+        np.testing.assert_array_equal(
+            adata.obsm["spatial"], [[10.0, 11.0], [20.0, 21.0], [30.0, 31.0]]
+        )
+        np.testing.assert_array_equal(adata.X.toarray(), [[1, 0], [2, 4], [3, 5]])
+        assert list(adata.obs["Area"]) == [100, 120, 90]
+
+    def test_fov_filter(self, tmp_path):
+        from spatialgpu.io import read_cosmx
+
+        self._write(tmp_path)
+        adata = read_cosmx(tmp_path, fov=2)
+        assert list(adata.obs_names) == ["2_1"]
+
+    def test_missing_metadata_cell_raises(self, tmp_path):
+        from spatialgpu.io import read_cosmx
+
+        self._write(tmp_path, drop_meta_cell=True)
+        with pytest.raises(ValueError, match="2_1"):
+            read_cosmx(tmp_path)

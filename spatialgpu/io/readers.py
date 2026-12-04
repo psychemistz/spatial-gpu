@@ -202,7 +202,14 @@ def read_cosmx(
             fov = [fov]
         expr_df = expr_df[expr_df["fov"].isin(fov)]
 
-    # Extract cell IDs and gene names
+    # cell_ID 0 collects transcripts outside any cell: not a cell
+    expr_df = expr_df[expr_df["cell_ID"] != 0]
+
+    # Cells are identified by (fov, cell_ID); cell_ID restarts in every FOV
+    cell_ids = pd.Index(
+        expr_df["fov"].astype(str) + "_" + expr_df["cell_ID"].astype(str)
+    )
+
     id_cols = [
         "cell_ID",
         "fov",
@@ -215,32 +222,39 @@ def read_cosmx(
         c for c in expr_df.columns if c not in id_cols and c not in ["cell", "Cell"]
     ]
 
-    # Create count matrix
-    X = expr_df[gene_cols].values
-
-    # Create AnnData
-    cell_ids = [f"cell_{i}" for i in range(len(expr_df))]
-
     adata = ad.AnnData(
-        X=sparse.csr_matrix(X),
+        X=sparse.csr_matrix(expr_df[gene_cols].values),
         obs=pd.DataFrame(index=cell_ids),
         var=pd.DataFrame(index=gene_cols),
     )
 
-    # Add metadata
-    for col in id_cols:
-        if col in expr_df.columns:
-            adata.obs[col] = expr_df[col].values
+    # Cell metadata (coordinates, area, ...) live in *metadata_file.csv
+    meta_files = sorted(path.glob("*metadata_file*.csv"))
+    if len(meta_files) > 1:
+        raise ValueError(
+            f"Several metadata files match in {path}: {[f.name for f in meta_files]}"
+        )
+    if meta_files:
+        meta = pd.read_csv(meta_files[0])
+        meta.index = meta["fov"].astype(str) + "_" + meta["cell_ID"].astype(str)
+        meta = _align_cells(meta, cell_ids, meta_files[0].name)
+        meta_cols = meta
+    else:
+        meta_cols = expr_df.set_index(cell_ids)
 
-    # Add spatial coordinates
-    if "CenterX_global_px" in expr_df.columns:
-        adata.obsm[spatial_key] = expr_df[
-            ["CenterX_global_px", "CenterY_global_px"]
-        ].values
-    elif "CenterX_local_px" in expr_df.columns:
-        adata.obsm[spatial_key] = expr_df[
-            ["CenterX_local_px", "CenterY_local_px"]
-        ].values
+    for col in meta_cols.columns:
+        if col in gene_cols:
+            continue
+        adata.obs[col] = meta_cols[col].values
+
+    # Spatial coordinates (global preferred)
+    for x_col, y_col in [
+        ("CenterX_global_px", "CenterY_global_px"),
+        ("CenterX_local_px", "CenterY_local_px"),
+    ]:
+        if x_col in meta_cols.columns and y_col in meta_cols.columns:
+            adata.obsm[spatial_key] = meta_cols[[x_col, y_col]].to_numpy(dtype=float)
+            break
 
     return adata
 
