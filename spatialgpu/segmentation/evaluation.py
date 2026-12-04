@@ -204,7 +204,9 @@ def compute_segmentation_metrics(
                     best_pred_idx = i
                     best_gt_idx = j
 
-        if best_iou < iou_threshold:
+        # best_pred_idx < 0: no unmatched pair left. Without this check a
+        # threshold <= 0 never breaks (best_iou stays 0 and index -1 repeats).
+        if best_pred_idx < 0 or best_iou < iou_threshold:
             break
 
         matched_pred.add(best_pred_idx)

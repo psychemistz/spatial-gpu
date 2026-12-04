@@ -217,6 +217,38 @@ class TestSegmentationMetrics:
         assert metrics.n_true_positive == 1
 
 
+class TestMetricsThresholdEdgeCases:
+    """Greedy matching must terminate for any iou_threshold (H11)."""
+
+    @staticmethod
+    def _call_with_alarm(seconds, fn, *args, **kwargs):
+        # A hang cannot fail an assert, so bound the call with SIGALRM.
+        import signal
+
+        def _timeout(signum, frame):
+            raise TimeoutError(f"call did not return within {seconds}s")
+
+        old = signal.signal(signal.SIGALRM, _timeout)
+        signal.alarm(seconds)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+
+    def test_zero_threshold_returns(self):
+        from spatialgpu.segmentation.evaluation import compute_segmentation_metrics
+
+        masks = np.zeros((20, 20), dtype=int)
+        masks[2:6, 2:6] = 1
+        masks[10:15, 10:15] = 2
+        metrics = self._call_with_alarm(
+            10, compute_segmentation_metrics, masks, masks, iou_threshold=0.0
+        )
+        assert metrics.n_true_positive == 2
+        assert metrics.precision == 1.0
+
+
 class TestMergeTiledMasks:
     """Tests for tiled mask merging."""
 
