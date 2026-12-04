@@ -467,3 +467,23 @@ class TestSpCorrelationFilter:
         pd.testing.assert_series_equal(
             fast["padj"], exact["padj"], rtol=1e-6, atol=1e-12
         )
+
+    @pytest.mark.skipif(
+        not __import__("importlib").util.find_spec("cupy"), reason="CuPy not installed"
+    )
+    def test_cupy_matches_scipy(self):
+        try:
+            import cupy as cp
+
+            cp.cuda.runtime.getDeviceCount()
+        except Exception:
+            pytest.skip("No GPU")
+        from spatialgpu.deconvolution.secact import _sp_correlation_filter
+
+        act, expr = self._data()
+        exact = _sp_correlation_filter(act, expr, vectorized=False, xp=np)
+        fast = _sp_correlation_filter(act, expr, vectorized=True, xp=cp)
+        pd.testing.assert_series_equal(fast["r"], exact["r"], rtol=1e-9, atol=1e-12)
+        pd.testing.assert_series_equal(
+            fast["padj"], exact["padj"], rtol=1e-6, atol=1e-12
+        )
