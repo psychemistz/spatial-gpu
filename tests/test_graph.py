@@ -492,3 +492,51 @@ class TestRadiusGraphGpuLogic:
         assert (conn != conn_cpu).nnz == 0
         assert dist.nnz == dist_cpu.nnz
         assert abs(dist - dist_cpu).max() < 1e-9
+
+
+class TestNhoodCounts:
+    """H10: counts are exact integers and independent of the sparse format."""
+
+    @staticmethod
+    def _adata_with_graph():
+        import anndata as ad
+        import pandas as pd
+
+        rng = np.random.default_rng(0)
+        n = 200
+        a = ad.AnnData(
+            X=np.zeros((n, 1)), obs=pd.DataFrame(index=[f"c{i}" for i in range(n)])
+        )
+        a.obs["cluster"] = pd.Categorical(rng.choice(["A", "B", "C"], n))
+        a.obsm["spatial"] = rng.uniform(0, 100, (n, 2))
+        return a
+
+    def test_counts_equal_across_sparse_formats(self):
+        import spatialgpu as sp
+
+        base = self._adata_with_graph()
+        sp.graph.spatial_neighbors(base, n_neighbors=6)
+        csr = sparse.csr_matrix(base.obsp["spatial_connectivities"])
+        explicit_zero = csr.copy()
+        explicit_zero.data = explicit_zero.data.copy()
+        explicit_zero.data[:5] = 0.0  # stored zeros are not edges
+
+        results = {}
+        for name, adj in {
+            "csr": csr,
+            "csc": csr.tocsc(),
+        }.items():
+            base.obsp["spatial_connectivities"] = adj
+            _, count = sp.graph.nhood_enrichment(
+                base, "cluster", n_perms=3, seed=0, copy=True, show_progress=False
+            )
+            results[name] = count
+        assert np.issubdtype(results["csr"].dtype, np.integer)
+        np.testing.assert_array_equal(results["csc"], results["csr"])
+        assert results["csr"].sum() == csr.nnz
+
+        base.obsp["spatial_connectivities"] = explicit_zero
+        _, count = sp.graph.nhood_enrichment(
+            base, "cluster", n_perms=3, seed=0, copy=True, show_progress=False
+        )
+        assert count.sum() == csr.nnz - 5

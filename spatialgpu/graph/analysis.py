@@ -73,10 +73,12 @@ def nhood_enrichment(
 
     n_clusters = len(categories)
 
-    # Get connectivity matrix
-    adj = adata.obsp[connectivity_key]
-    if not sparse.issparse(adj):
-        adj = sparse.csr_matrix(adj)
+    # Canonical CSR: the GPU kernel reads indptr/indices as rows, so CSC input
+    # would be transposed; explicitly stored zeros are not edges (the CPU path
+    # skips them via nonzero()).
+    adj = sparse.csr_matrix(adata.obsp[connectivity_key])
+    adj.sum_duplicates()
+    adj.eliminate_zeros()
 
     if backend.is_gpu_active:
         zscore, count = _nhood_enrichment_gpu(
@@ -121,18 +123,17 @@ def _nhood_enrichment_gpu(
     cluster_idx_gpu = to_gpu(cluster_idx.astype(np.int32))
 
     # Convert sparse matrix to GPU
-    adj_data = to_gpu(adj.data.astype(np.float32))
     adj_indices = to_gpu(adj.indices.astype(np.int32))
     adj_indptr = to_gpu(adj.indptr.astype(np.int32))
 
     # Compute observed counts
     count = _compute_interaction_count_gpu(
-        adj_data, adj_indices, adj_indptr, cluster_idx_gpu, n_clusters
+        adj_indices, adj_indptr, cluster_idx_gpu, n_clusters
     )
     count = to_cpu(count)
 
     # Permutation test
-    perm_counts = cp.zeros((n_perms, n_clusters, n_clusters), dtype=cp.float32)
+    perm_counts = cp.zeros((n_perms, n_clusters, n_clusters), dtype=cp.float64)
 
     iterator = range(n_perms)
     if show_progress:
@@ -142,7 +143,7 @@ def _nhood_enrichment_gpu(
         # Permute cluster labels
         perm_idx = cp.random.permutation(cluster_idx_gpu)
         perm_count = _compute_interaction_count_gpu(
-            adj_data, adj_indices, adj_indptr, perm_idx, n_clusters
+            adj_indices, adj_indptr, perm_idx, n_clusters
         )
         perm_counts[i] = perm_count
 
@@ -159,7 +160,6 @@ def _nhood_enrichment_gpu(
 
 
 def _compute_interaction_count_gpu(
-    adj_data,
     adj_indices,
     adj_indptr,
     cluster_idx,
@@ -169,12 +169,13 @@ def _compute_interaction_count_gpu(
     import cupy as cp
 
     n_cells = len(cluster_idx)
-    count = cp.zeros((n_clusters, n_clusters), dtype=cp.float32)
+    # 64-bit integer counts: float32 stops incrementing at 2^24 (~16.7M edges)
+    count = cp.zeros((n_clusters, n_clusters), dtype=cp.uint64)
 
     # CUDA kernel for counting interactions
     interaction_kernel = cp.ElementwiseKernel(
         "raw int32 adj_indices, raw int32 adj_indptr, raw int32 cluster_idx, int32 n_clusters",
-        "raw float32 count",
+        "raw uint64 count",
         """
         int cell_i = i;
         int cluster_i = cluster_idx[cell_i];
@@ -184,7 +185,7 @@ def _compute_interaction_count_gpu(
         for (int j = start; j < end; j++) {
             int cell_j = adj_indices[j];
             int cluster_j = cluster_idx[cell_j];
-            atomicAdd(&count[cluster_i * n_clusters + cluster_j], 1.0f);
+            atomicAdd(&count[cluster_i * n_clusters + cluster_j], 1ULL);
         }
         """,
         "interaction_kernel",
@@ -213,7 +214,7 @@ def _nhood_enrichment_cpu(
     count = _compute_interaction_count_cpu(adj, cluster_idx, n_clusters)
 
     # Permutation test
-    perm_counts = np.zeros((n_perms, n_clusters, n_clusters), dtype=np.float32)
+    perm_counts = np.zeros((n_perms, n_clusters, n_clusters), dtype=np.float64)
 
     iterator = range(n_perms)
     if show_progress:
@@ -239,7 +240,8 @@ def _compute_interaction_count_cpu(
     n_clusters: int,
 ) -> NDArray:
     """Compute interaction count matrix on CPU."""
-    count = np.zeros((n_clusters, n_clusters), dtype=np.float32)
+    # 64-bit integer counts: float32 stops incrementing at 2^24 (~16.7M edges)
+    count = np.zeros((n_clusters, n_clusters), dtype=np.int64)
 
     rows, cols = adj.nonzero()
     cluster_rows = cluster_idx[rows]
