@@ -458,3 +458,37 @@ class TestCosineTransform:
             b.obsp["spatial_connectivities"].toarray(),
             atol=1e-12,
         )
+
+
+class TestRadiusGraphGpuLogic:
+    """H6: the GPU radius graph (run on NumPy) must equal the CPU graph."""
+
+    @staticmethod
+    def _coords():
+        rng = np.random.default_rng(0)
+        pts = rng.uniform(5000, 12000, (1500, 2))  # Xenium-scale coordinates
+        pts[1] = pts[0]  # a coincident pair of distinct cells
+        return pts
+
+    @pytest.mark.parametrize(
+        "xp_name",
+        [
+            "numpy",
+            pytest.param(
+                "cupy", marks=pytest.mark.skipif(not _gpu_available(), reason="No GPU")
+            ),
+        ],
+    )
+    def test_matches_cpu_at_large_coordinates(self, xp_name):
+        import importlib
+
+        from spatialgpu.graph.neighbors import _radius_graph_cpu, _radius_graph_gpu
+
+        xp = importlib.import_module(xp_name)
+        pts = self._coords()
+        conn_cpu, dist_cpu = _radius_graph_cpu(pts, radius=150.0)
+        conn, dist = _radius_graph_gpu(pts, radius=150.0, xp=xp)
+        assert conn.diagonal().sum() == 0
+        assert (conn != conn_cpu).nnz == 0
+        assert dist.nnz == dist_cpu.nnz
+        assert abs(dist - dist_cpu).max() < 1e-9

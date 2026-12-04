@@ -386,25 +386,20 @@ def _radius_graph_gpu(
     coords: NDArray,
     radius: float,
     set_diag: bool = False,
+    xp=None,
 ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
-    """GPU implementation of radius graph."""
-    from spatialgpu.core.array_utils import to_cpu, to_gpu
-    from spatialgpu.core.backend import get_backend
-
-    get_backend()
-    import cupy as cp
+    """GPU radius graph; ``xp`` = CuPy (default) or NumPy (same code, for tests)."""
+    if xp is None:
+        import cupy as xp
 
     n_cells = coords.shape[0]
-    coords_gpu = to_gpu(coords.astype(np.float32))
+    # Centred float64: the ||a||^2+||b||^2-2ab expansion in float32 on raw
+    # Xenium-scale coordinates loses whole units (self-loops, wrong edges).
+    coords_gpu = xp.asarray(coords.astype(np.float64) - coords.mean(axis=0))
 
-    # Compute pairwise distances in chunks to manage memory
     chunk_size = min(10000, n_cells)
-    rows = []
-    cols = []
-    dists = []
-
-    # Pre-compute squared norms for memory-efficient distance computation
-    all_sq_norms = cp.sum(coords_gpu**2, axis=1, keepdims=True)
+    rows, cols, dists = [], [], []
+    all_sq_norms = xp.sum(coords_gpu**2, axis=1, keepdims=True)
 
     for i in range(0, n_cells, chunk_size):
         end_i = min(i + chunk_size, n_cells)
@@ -414,43 +409,38 @@ def _radius_graph_gpu(
         for j in range(0, n_cells, chunk_size):
             end_j = min(j + chunk_size, n_cells)
             chunk_j = coords_gpu[j:end_j]
-
-            # ||a-b||^2 = ||a||^2 + ||b||^2 - 2*a.b (avoids large 3D intermediate)
             dists_sq = chunk_sq_i + all_sq_norms[j:end_j].T - 2.0 * chunk_i @ chunk_j.T
-            dist_chunk = cp.sqrt(cp.maximum(dists_sq, 0.0))
+            # Expansion distances only pick candidates (with slack); edges and
+            # lengths come from exact differences, self-pairs dropped by index.
+            candidates = dists_sq <= (radius * (1 + 1e-6)) ** 2 + 1e-9
+            local_rows, local_cols = xp.where(candidates)
+            diff = coords_gpu[local_rows + i] - coords_gpu[local_cols + j]
+            d_exact = xp.sqrt((diff * diff).sum(axis=1))
+            keep = (d_exact <= radius) & (local_rows + i != local_cols + j)
+            rows.append(_host(local_rows[keep]) + i)
+            cols.append(_host(local_cols[keep]) + j)
+            dists.append(_host(d_exact[keep]))
 
-            # Find pairs within radius
-            mask = (dist_chunk <= radius) & (dist_chunk > 0)
-            local_rows, local_cols = cp.where(mask)
+    all_rows = np.concatenate(rows) if rows else np.array([], dtype=np.int64)
+    all_cols = np.concatenate(cols) if cols else np.array([], dtype=np.int64)
+    all_dists = np.concatenate(dists) if dists else np.array([], dtype=np.float64)
 
-            rows.append(to_cpu(local_rows) + i)
-            cols.append(to_cpu(local_cols) + j)
-            dists.append(to_cpu(dist_chunk[mask]))
-
-    # Concatenate all results
-    if rows:
-        all_rows = np.concatenate(rows)
-        all_cols = np.concatenate(cols)
-        all_dists = np.concatenate(dists)
-    else:
-        all_rows = np.array([], dtype=np.int64)
-        all_cols = np.array([], dtype=np.int64)
-        all_dists = np.array([], dtype=np.float32)
-
-    # Build sparse matrices
     connectivities = sparse.csr_matrix(
-        (np.ones(len(all_rows)), (all_rows, all_cols)),
-        shape=(n_cells, n_cells),
+        (np.ones(len(all_rows)), (all_rows, all_cols)), shape=(n_cells, n_cells)
     )
+    # Like the CPU path (sklearn + eliminate_zeros): coincident distinct cells
+    # are connected but have no stored distance.
     distances = sparse.csr_matrix(
-        (all_dists, (all_rows, all_cols)),
-        shape=(n_cells, n_cells),
+        (all_dists, (all_rows, all_cols)), shape=(n_cells, n_cells)
     )
-
+    distances.eliminate_zeros()
     if set_diag:
         connectivities.setdiag(1)
-
     return connectivities, distances
+
+
+def _host(a) -> NDArray:
+    return a.get() if hasattr(a, "get") else np.asarray(a)
 
 
 def _radius_graph_cpu(
