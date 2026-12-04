@@ -17,6 +17,30 @@ if TYPE_CHECKING:
     from matplotlib.figure import Figure
 
 
+_NA_COLOR = "lightgray"
+
+
+def _category_palette(palette, n: int) -> list:
+    """Colours for ``n`` categories.
+
+    ``None``: tab20 for up to 20 categories (unchanged), otherwise ``n``
+    distinct colours sampled from turbo (tab20 would repeat). A string is a
+    matplotlib colormap name; a sequence is used as given.
+    """
+    import matplotlib.pyplot as plt
+
+    if palette is None:
+        if n <= 20:
+            return list(plt.cm.tab20.colors[:n])
+        return [plt.cm.turbo(x) for x in np.linspace(0, 1, n)]
+    if isinstance(palette, str):
+        cmap = plt.get_cmap(palette)
+        if hasattr(cmap, "colors") and len(cmap.colors) >= n:
+            return list(cmap.colors[:n])
+        return [cmap(x) for x in np.linspace(0, 1, n)]
+    return list(palette)
+
+
 def spatial_scatter(
     adata: ad.AnnData,
     color: str | None = None,
@@ -94,10 +118,11 @@ def spatial_scatter(
             categories = c.cat.categories
             c_numeric = c.cat.codes.values
 
-            if palette is None:
-                palette = plt.cm.tab20.colors[: len(categories)]
-
-            colors = [palette[i % len(palette)] for i in c_numeric]
+            palette = _category_palette(palette, len(categories))
+            # Code -1 is a missing label: grey, not the last palette colour
+            colors = [
+                palette[i % len(palette)] if i >= 0 else _NA_COLOR for i in c_numeric
+            ]
 
             scatter = ax.scatter(
                 coords[:, 0],
@@ -109,8 +134,18 @@ def spatial_scatter(
             )
 
             if show_legend:
+                from matplotlib.lines import Line2D
+
+                # Proxy artists: plt.scatter([], []) would draw on plt.gca()
                 handles = [
-                    plt.scatter([], [], c=[palette[i % len(palette)]], label=cat)
+                    Line2D(
+                        [],
+                        [],
+                        marker="o",
+                        linestyle="",
+                        color=palette[i % len(palette)],
+                        label=cat,
+                    )
                     for i, cat in enumerate(categories)
                 ]
                 ax.legend(handles=handles, title=color, loc="best")

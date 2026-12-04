@@ -47,3 +47,64 @@ class TestSpatialHeatmap:
         titles = [ax.get_title() for ax in fig.axes if ax.axison]
         assert titles.count("g0") == 2 and titles.count("g1") == 2
         plt.close(fig)
+
+
+class TestCategoricalColours:
+    """M20: NaN labels, string palettes and >20 categories."""
+
+    @staticmethod
+    def _cat_adata(labels):
+        import anndata as ad
+
+        n = len(labels)
+        a = ad.AnnData(
+            X=np.zeros((n, 1)), obs=pd.DataFrame(index=[f"c{i}" for i in range(n)])
+        )
+        a.obs["grp"] = pd.Categorical(labels)
+        a.obsm["spatial"] = np.c_[np.arange(n, dtype=float), np.zeros(n)]
+        return a
+
+    @staticmethod
+    def _facecolors(ax):
+        return ax.collections[0].get_facecolors()[:, :3]
+
+    def test_nan_label_not_coloured_as_last_category(self):
+        import spatialgpu as sp
+
+        a = self._cat_adata(["A", "B", None, "B"])
+        fig, ax = plt.subplots()
+        sp.viz.spatial_scatter(a, color="grp", ax=ax, show_legend=False)
+        fc = self._facecolors(ax)
+        assert not np.allclose(fc[2], fc[1])  # NaN != last category "B"
+        plt.close(fig)
+
+    def test_string_palette_is_a_colormap(self):
+        import spatialgpu as sp
+
+        a = self._cat_adata(["A", "B", "C"])
+        fig, ax = plt.subplots()
+        sp.viz.spatial_scatter(a, color="grp", ax=ax, palette="Set1", show_legend=False)
+        set1 = np.asarray(plt.get_cmap("Set1").colors)[:3]
+        np.testing.assert_allclose(self._facecolors(ax), set1, atol=1e-6)
+        plt.close(fig)
+
+    def test_more_than_20_categories_distinct(self):
+        import spatialgpu as sp
+
+        a = self._cat_adata([f"k{i:02d}" for i in range(25)])
+        fig, ax = plt.subplots()
+        sp.viz.spatial_scatter(a, color="grp", ax=ax, show_legend=False)
+        fc = np.round(self._facecolors(ax), 6)
+        assert len({tuple(c) for c in fc}) == 25
+        plt.close(fig)
+
+    def test_legend_does_not_draw_on_other_axes(self):
+        import spatialgpu as sp
+
+        a = self._cat_adata(["A", "B"])
+        fig, (ax_other, ax) = plt.subplots(1, 2)
+        plt.sca(ax_other)  # current axes is a different subplot
+        sp.viz.spatial_scatter(a, color="grp", ax=ax, show_legend=True)
+        assert len(ax_other.collections) == 0
+        assert ax.get_legend() is not None
+        plt.close(fig)
