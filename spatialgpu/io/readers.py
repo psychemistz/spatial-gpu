@@ -291,11 +291,13 @@ def read_merscope(
     # Find metadata
     meta_file = path / "cell_metadata.csv"
     if not meta_file.exists():
-        meta_files = list(path.glob("*metadata*.csv"))
-        if meta_files:
-            meta_file = meta_files[0]
-        else:
-            meta_file = None
+        meta_files = sorted(path.glob("*metadata*.csv"))
+        if len(meta_files) > 1:
+            raise ValueError(
+                f"Several metadata files match in {path}: "
+                f"{[f.name for f in meta_files]}; expected cell_metadata.csv."
+            )
+        meta_file = meta_files[0] if meta_files else None
 
     # Create AnnData
     X = df.values
@@ -313,8 +315,7 @@ def read_merscope(
         meta_df = pd.read_csv(meta_file, index_col=0)
         meta_df.index = meta_df.index.astype(str)
 
-        # Reindex to match
-        meta_df = meta_df.reindex(cell_ids)
+        meta_df = _align_cells(meta_df, cell_ids, meta_file.name)
 
         for col in meta_df.columns:
             adata.obs[col] = meta_df[col].values
@@ -331,6 +332,21 @@ def read_merscope(
                 break
 
     return adata
+
+
+def _align_cells(table: pd.DataFrame, cell_ids, source: str) -> pd.DataFrame:
+    """Reorder ``table`` rows to ``cell_ids``; raise if any cell is missing.
+
+    reindex alone would silently give missing cells NaN metadata/coordinates.
+    """
+    cell_ids = pd.Index(cell_ids).astype(str)
+    missing = cell_ids.difference(table.index)
+    if len(missing) > 0:
+        raise ValueError(
+            f"{len(missing)} cells are missing from {source}, "
+            f"e.g. {list(missing[:3])}."
+        )
+    return table.loc[cell_ids]
 
 
 def _pop_coords(
@@ -407,7 +423,7 @@ def read_spatial_csv(
     if coord_file is not None:
         coord_df = pd.read_csv(coord_file, index_col=0)
         coord_df.index = coord_df.index.astype(str)
-        coord_df = coord_df.reindex(adata.obs_names)
+        coord_df = _align_cells(coord_df, adata.obs_names, Path(coord_file).name)
 
         adata.obsm[spatial_key] = coord_df[[x_col, y_col]].values
 
@@ -474,7 +490,7 @@ def read_spatial_parquet(
         if coord_df.index.name is None:
             coord_df = coord_df.set_index(coord_df.columns[0])
         coord_df.index = coord_df.index.astype(str)
-        coord_df = coord_df.reindex(adata.obs_names)
+        coord_df = _align_cells(coord_df, adata.obs_names, Path(coord_file).name)
 
         adata.obsm[spatial_key] = coord_df[[x_col, y_col]].values
 

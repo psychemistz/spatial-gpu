@@ -171,3 +171,62 @@ class TestReadVisiumSpatialKey:
         monkeypatch.setattr(sc, "read_visium", lambda *a, **k: fake.copy())
         adata = read_visium("unused", spatial_key=key)
         np.testing.assert_array_equal(adata.obsm[key], fake.obsm["spatial"])
+
+
+class TestMissingCellsRaise:
+    """M10: cells missing from metadata/coordinates raise instead of NaN coords."""
+
+    @staticmethod
+    def _counts():
+        return pd.DataFrame(
+            {"G1": [1, 2, 3], "G2": [0, 1, 0]},
+            index=pd.Index(["c0", "c1", "c2"], name="cell"),
+        )
+
+    @staticmethod
+    def _coords(cells):
+        return pd.DataFrame(
+            {"x": np.arange(len(cells), dtype=float), "y": np.zeros(len(cells))},
+            index=pd.Index(cells, name="cell"),
+        )
+
+    def test_merscope_missing_metadata_cell(self, tmp_path):
+        from spatialgpu.io import read_merscope
+
+        self._counts().to_csv(tmp_path / "cell_by_gene.csv")
+        meta = self._coords(["c0", "c1"]).rename(
+            columns={"x": "center_x", "y": "center_y"}
+        )
+        meta.to_csv(tmp_path / "cell_metadata.csv")
+        with pytest.raises(ValueError, match="c2"):
+            read_merscope(tmp_path)
+
+    def test_merscope_ambiguous_metadata_file(self, tmp_path):
+        from spatialgpu.io import read_merscope
+
+        self._counts().to_csv(tmp_path / "cell_by_gene.csv")
+        for name in ("a_metadata.csv", "b_metadata.csv"):
+            self._coords(["c0", "c1", "c2"]).to_csv(tmp_path / name)
+        with pytest.raises(ValueError, match="metadata"):
+            read_merscope(tmp_path)
+
+    def test_csv_missing_coordinate_cell(self, tmp_path):
+        from spatialgpu.io import read_spatial_csv
+
+        self._counts().to_csv(tmp_path / "counts.csv")
+        self._coords(["c0", "c2"]).to_csv(tmp_path / "coords.csv")
+        with pytest.raises(ValueError, match="c1"):
+            read_spatial_csv(
+                tmp_path / "counts.csv", coord_file=tmp_path / "coords.csv"
+            )
+
+    def test_parquet_missing_coordinate_cell(self, tmp_path):
+        pytest.importorskip("pyarrow")
+        from spatialgpu.io import read_spatial_parquet
+
+        self._counts().to_parquet(tmp_path / "counts.parquet")
+        self._coords(["c1", "c2"]).to_parquet(tmp_path / "coords.parquet")
+        with pytest.raises(ValueError, match="c0"):
+            read_spatial_parquet(
+                tmp_path / "counts.parquet", coord_file=tmp_path / "coords.parquet"
+            )
