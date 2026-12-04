@@ -2,6 +2,8 @@
 
 Pass 1 · 2026-12-04 · base `main` 8a26c75 · branch `chore/techdebt-pass-1`
 
+**Status:** H1–H14 fixed (Pass 1a). H15 open (awaiting cellpose 4 API check). MEDIUM, LOW and DECISION items open.
+
 This ledger combines a repository review (correctness) and a tech-debt scan. The scan follows the
 `techdebt` checklist: duplication, dead code, outdated patterns, smells, and missing best practice.
 
@@ -93,7 +95,7 @@ The HIGH items cluster in four places:
 ### 1a. Deconvolution
 
 ```
-H1   deconvolution/core.py:113-118                   HIGH · FIX · open   [verified]
+H1   deconvolution/core.py:113-118                   HIGH · FIX · fixed f7865fd   [verified]
      Defect   deconvolution() stores a fresh load_comb_ref() as uns[...]["Ref"]. That is not the
               reference it actually used: for LIHC/CHOL the used reference also includes
               Hepatocyte/Cholangiocyte. The stored object is the lru_cache instance itself
@@ -107,7 +109,7 @@ H1   deconvolution/core.py:113-118                   HIGH · FIX · open   [veri
      Verify   deconvolution(adata, "LIHC"): "Hepatocyte" in Ref["refProfiles"].columns and
               Ref is not load_comb_ref(). Both fail before the fix.
 
-H2   deconvolution/extensions.py:740-745, 943-956    HIGH · FIX · open   [verified]
+H2   deconvolution/extensions.py:740-745, 943-956    HIGH · FIX · fixed 0025f45   [verified]
      Defect   New malignant states are never written into Ref["lineageTree"], so the guard
               "already includes multiple malignant states" can never fire. Both entry points
               (the default path and custom_scrnaseq) have this problem.
@@ -120,7 +122,7 @@ H2   deconvolution/extensions.py:740-745, 943-956    HIGH · FIX · open   [veri
 ### 1b. CPU/GPU parity
 
 ```
-H3   deconvolution/spatial_correlation.py:533-539    HIGH · FIX · open   [verified]
+H3   deconvolution/spatial_correlation.py:533-539    HIGH · FIX · fixed 76bd35e (GPU check pending)   [verified]
      Defect   The GPU cal_weights decides `d <= radius` from gpu_cdist's ||a||²+||b||²-2ab
               distances. io.py puts Visium spots on an exact grid, so about 36% of neighbour pairs
               sit exactly at radius=200 µm. Rounding then decides those pairs at random.
@@ -133,7 +135,7 @@ H3   deconvolution/spatial_correlation.py:533-539    HIGH · FIX · open   [veri
      Verify   Add a Visium hex-grid case to TestGPUCalWeightsEquivalence (GPU job).
               Today nnz and entries differ.
 
-H4   deconvolution/secact.py:301-309                  HIGH · FIX · open   [verified]
+H4   deconvolution/secact.py:301-309                  HIGH · FIX · fixed 0b0ce17 (GPU check pending)   [verified]
      Defect   The GPU Spearman filter in secact_signaling_patterns gives constant rows r=0, p=1.
               The CPU gives NaN, and NaN is excluded from BH.
      Impact   A constant row is common: any protein whose z-scores are all negative becomes all
@@ -143,7 +145,7 @@ H4   deconvolution/secact.py:301-309                  HIGH · FIX · open   [ver
               _sp_correlation_filter(act, expr, xp); secact_spatial_ccc (1086-1106) repeats it.
      Verify   Call the helper with xp=numpy on constant rows: padj must equal scipy + BH.
 
-H6   graph/neighbors.py:398, 419-423                  HIGH · FIX · open   [verified]
+H6   graph/neighbors.py:398, 419-423                  HIGH · FIX · fixed c376f37 (GPU check pending)   [verified]
      Defect   _radius_graph_gpu has the bug class fixed for kNN in PR #3. It computes float32
               distances by expansion on uncentred coordinates and excludes self-pairs with
               `dist > 0`. On CPU (472-475), coincident points stay in connectivities but are
@@ -155,7 +157,7 @@ H6   graph/neighbors.py:398, 419-423                  HIGH · FIX · open   [ver
      Verify   GPU vs CPU radius graph at coordinates +1e4. A duplicate-coordinate case must have
               an empty diagonal and conn.nnz == dist.nnz.
 
-H10  graph/analysis.py:124, 172-187, 242              HIGH · FIX · open   [read]
+H10  graph/analysis.py:124, 172-187, 242              HIGH · FIX · fixed dbbbdc9 (GPU check pending)   [read]
      Defect   nhood_enrichment counts are float32, so they saturate at 2^24. The GPU kernel
               reads indptr/indices assuming CSR.
      Impact   Above about 16.7M edges for one cluster pair, the z-scores are silently wrong.
@@ -170,7 +172,7 @@ H10  graph/analysis.py:124, 172-187, 242              HIGH · FIX · open   [rea
 ### 1c. Plots, I/O and graph transforms
 
 ```
-H5   deconvolution/visualization.py:501-574, 1052    HIGH · FIX · open   [verified]
+H5   deconvolution/visualization.py:501-574, 1052    HIGH · FIX · fixed fe696e3   [verified]
      Defect   visualize_cell_type_pair matches spot groups (in propMat order) to coordinates and
               LR scores (in obs order) by position. _prepare_interface does the same.
      Impact   An IndexError when deconvolution dropped a spot. When the order differs, the plot is
@@ -179,7 +181,7 @@ H5   deconvolution/visualization.py:501-574, 1052    HIGH · FIX · open   [veri
               LRNetworkScore_columns.
      Verify   Reuse the existing _drop_first_spot / reversed-column fixtures.
 
-H7   graph/neighbors.py:561-581                       HIGH · FIX · open   [verified]
+H7   graph/neighbors.py:561-581                       HIGH · FIX · fixed 68a4411   [verified]
      Defect   transform="cosine" takes the cosine of raw coordinate vectors, measured from the
               origin.
      Impact   Shifting the tissue by 1000 changes the weights by up to 0.28. The result does not
@@ -187,7 +189,7 @@ H7   graph/neighbors.py:561-581                       HIGH · FIX · open   [ver
      Action   Use sklearn cosine_similarity(adj, dense_output=False).
      Verify   Match sq.gr.spatial_neighbors(transform="cosine"); the result is translation-invariant.
 
-H8   io/writers.py:146-182                            HIGH · FIX · open   [verified]
+H8   io/writers.py:146-182                            HIGH · FIX · fixed c10dca2   [verified]
      Defect   export_to_spatialdata always crashes. With spatialdata 0.4.0 it fails with
               "Column 'radius' not found". It also passes the wrong region/instance keys and uses
               the wrong SpatialData constructor.
@@ -196,7 +198,7 @@ H8   io/writers.py:146-182                            HIGH · FIX · open   [ver
               SpatialData(shapes={..}, tables={..}).
      Verify   Round-trip test with importorskip("spatialdata").
 
-H9   io/readers.py:384-401, 440-459                   HIGH · FIX · open   [verified]
+H9   io/readers.py:384-401, 440-459                   HIGH · FIX · fixed 30eb046   [verified]
      Defect   With coord_file=None, read_spatial_csv/parquet load x_col/y_col as genes and set
               no obsm.
      Impact   var gets "x" and "y" as genes, and there are no coordinates.
@@ -207,7 +209,7 @@ H9   io/readers.py:384-401, 440-459                   HIGH · FIX · open   [ver
 ### 1d. Segmentation and visualization
 
 ```
-H11  segmentation/evaluation.py:190-212               HIGH · FIX · open   [verified]
+H11  segmentation/evaluation.py:190-212               HIGH · FIX · fixed 6fa2f2b   [verified]
      Defect   With iou_threshold <= 0, greedy matching never ends: best_iou stays 0 and index -1
               keeps being appended.
      Impact   compute_segmentation_metrics hangs forever. In this review it returned in 0.9 s at
@@ -215,13 +217,13 @@ H11  segmentation/evaluation.py:190-212               HIGH · FIX · open   [ver
      Action   Break when best_pred_idx < 0 or best_iou < threshold.
      Verify   With threshold 0.0 the call returns TP=2 (run under a timeout).
 
-H12  visualization/plotting.py:227-234                HIGH · FIX · open   [verified]
+H12  visualization/plotting.py:227-234                HIGH · FIX · fixed 3e0f5c9   [verified]
      Defect   With a single gene, spatial_heatmap wraps a 1x4 axes array into shape (1,1,4).
      Impact   AttributeError for one gene with the default n_cols.
      Action   plt.subplots(..., squeeze=False); drop the three reshape branches.
      Verify   One gene gives 4 axes, 3 of them hidden.
 
-H13  segmentation/transcript.py:72-74, 292-298        HIGH · FIX · open   [read]
+H13  segmentation/transcript.py:72-74, 292-298        HIGH · FIX · fixed 50bdee3   [read]
      Defect   density[cid] is indexed by the raw cell ID. Out-of-bounds or NaN transcripts are
               clipped onto the edge pixels.
      Impact   IndexError for non-contiguous labels (for example after remove_edge_cells or a
@@ -229,7 +231,7 @@ H13  segmentation/transcript.py:72-74, 292-298        HIGH · FIX · open   [rea
      Action   Map IDs to positions. Assign out-of-bounds transcripts to 0.
      Verify   A mask with id 5 does not raise; an off-image transcript gets cell 0.
 
-H14  segmentation/core.py:188; utils.py:164-244       HIGH · FIX · open   [read]
+H14  segmentation/core.py:188; utils.py:164-244       HIGH · FIX · fixed 6cdd127   [read]
      Defect   overlap == tile_size raises a range() ValueError. overlap > tile_size silently
               returns an all-zero mask.
      Impact   An empty segmentation with no error.
