@@ -1,0 +1,600 @@
+# Technical debt ledger: spatial-gpu
+
+Pass 1 · 2026-12-04 · base `main` 8a26c75 · branch `chore/techdebt-pass-1`
+
+This ledger combines a repository review (correctness) and a tech-debt scan. The scan follows the
+`techdebt` checklist: duplication, dead code, outdated patterns, smells, and missing best practice.
+
+---
+
+## How to read this ledger
+
+Every finding is listed as:
+
+```
+ID   file:line                               SEVERITY · CLASS · status
+     Defect   what is wrong
+     Impact   concrete consequence for a user (why it matters)
+     Action   the fix (FIX), the reason (KEEP), or the question (DECISION)
+     Verify   how a test proves it (FIX); "fails before" names the check that must fail on main
+```
+
+**Severity**
+
+- **HIGH**: wrong results, a crash or hang, data loss, a security issue, or a test that cannot fail
+  on a critical path.
+- **MEDIUM**: a real maintainability, robustness, performance or UX defect.
+- **LOW**: style, naming, or a minor smell.
+
+**Class**
+
+- **FIX**: safe and verifiable by a test, and it clearly improves the code.
+- **KEEP**: intentional, constrained by the public API, or a generic smell with no concrete gain.
+  The reason is given.
+- **DECISION**: needs the maintainer, because it changes behaviour, the API or policy.
+
+**Rules for FIX items**
+
+- Numerics are frozen except where the item is itself a correctness bug.
+- Refactors must produce identical output.
+- The public API is frozen: no renames, removals, new defaults or signature changes.
+
+**Evidence tags**
+
+- `[verified]`: reproduced with a runnable snippet during this review.
+- `[read]`: established by reading the code.
+- `[unverified]`: plausible, but not reproducible here.
+
+**Already fixed in PR #3/#4; not re-listed here:**
+
+- Ward.D emulation
+- spot alignment in plots, SecAct and `cci_cell_type_pair`
+- the `generate_ref` annotation order
+- DE BH over all genes
+- exact Level-2 QP
+- UCell
+- kNN self-loops
+- Ripley F/G
+- NaN cluster labels
+- `gpu_cdist`
+- the batched edge swap
+- CoxPH exception handling
+- `read_xenium`
+- co-occurrence (now squidpy's definition)
+- the Docker CI gate
+- Jupyter exposure
+
+---
+
+## Summary
+
+| Severity | FIX | DECISION | KEEP |
+|----------|----:|---------:|-----:|
+| HIGH     | 15 (H1–H15) | 3 (D-H1–D-H3) | 0 |
+| MEDIUM   | 30 (M1–M30) | 12 (D-M1–D-M12) | 0 |
+| LOW      | 5 bundles (L1–L5) | 6 (D-L1–D-L6) | 9 (K1–K9) |
+
+The HIGH items cluster in four places:
+
+1. **Code paths that were never tested:**
+   - GPU radius graph
+   - `export_to_spatialdata`
+   - the CSV/parquet readers
+   - `deconvolution_malignant`
+2. **CPU/GPU divergence on real data shapes.** One example: the Visium grid puts 36% of neighbour pairs
+   exactly at the default radius.
+3. **Positional alignment** in the two plots that PR #3 missed.
+4. **Segmentation edge cases:** a hang, crashes, and tiling.
+
+---
+
+## 1. HIGH
+
+### 1a. Deconvolution
+
+```
+H1   deconvolution/core.py:113-118                   HIGH · FIX · open   [verified]
+     Defect   deconvolution() stores a fresh load_comb_ref() as uns[...]["Ref"]. That is not the
+              reference it actually used: for LIHC/CHOL the used reference also includes
+              Hepatocyte/Cholangiocyte. The stored object is the lru_cache instance itself
+              (`Ref is load_comb_ref()`), and a bare `except Exception` hides load errors.
+     Impact   deconvolution_malignant never subtracts Hepatocyte/Cholangiocyte, so malignant
+              fractions are over-estimated for LIHC/CHOL. cci_colocalization gives NaN
+              reference_rho for those cell types. Editing the stored Ref in place corrupts every
+              later run in the process.
+     Action   Return the used ref from _deconvolution_python and store copy.deepcopy(ref).
+              Remove the reload and the try/except.
+     Verify   deconvolution(adata, "LIHC"): "Hepatocyte" in Ref["refProfiles"].columns and
+              Ref is not load_comb_ref(). Both fail before the fix.
+
+H2   deconvolution/extensions.py:740-745, 943-956    HIGH · FIX · open   [verified]
+     Defect   New malignant states are never written into Ref["lineageTree"], so the guard
+              "already includes multiple malignant states" can never fire. Both entry points
+              (the default path and custom_scrnaseq) have this problem.
+     Impact   A second deconvolution_malignant call silently duplicates the "Malignant cell
+              state A..." rows. The duplicate index labels then break .loc downstream.
+     Action   Store a copied Ref with lineageTree[malignant] = state names, in both paths.
+     Verify   A second call raises ValueError. Before the fix it duplicates rows.
+```
+
+### 1b. CPU/GPU parity
+
+```
+H3   deconvolution/spatial_correlation.py:533-539    HIGH · FIX · open   [verified]
+     Defect   The GPU cal_weights decides `d <= radius` from gpu_cdist's ||a||²+||b||²-2ab
+              distances. io.py puts Visium spots on an exact grid, so about 36% of neighbour pairs
+              sit exactly at radius=200 µm. Rounding then decides those pairs at random.
+     Impact   On an 80x40 Visium grid, 2,726 in/out decisions differ from the exact CPU distance.
+              Each affected pair has weight e^-2. Moran's I and the SecAct patterns/velocity
+              differ on GPU nodes once there are more than 1000 spots. The PR #3 test used
+              random coordinates, so it could not hit a tie.
+     Action   Use the GPU only to select candidates (d <= r·(1+1e-6)). Recompute the exact
+              distance from coordinate differences and keep (d>0)&(d<=r), exactly as the CPU does.
+     Verify   Add a Visium hex-grid case to TestGPUCalWeightsEquivalence (GPU job).
+              Today nnz and entries differ.
+
+H4   deconvolution/secact.py:301-309                  HIGH · FIX · open   [verified]
+     Defect   The GPU Spearman filter in secact_signaling_patterns gives constant rows r=0, p=1.
+              The CPU gives NaN, and NaN is excluded from BH.
+     Impact   A constant row is common: any protein whose z-scores are all negative becomes all
+              zeros after clip(lower=0). With 400 proteins, half of them constant, the CPU kept 81
+              proteins and the GPU kept 64.
+     Action   Set NaN where the denominator is 0. Factor the filter into
+              _sp_correlation_filter(act, expr, xp); secact_spatial_ccc (1086-1106) repeats it.
+     Verify   Call the helper with xp=numpy on constant rows: padj must equal scipy + BH.
+
+H6   graph/neighbors.py:398, 419-423                  HIGH · FIX · open   [verified]
+     Defect   _radius_graph_gpu has the bug class fixed for kNN in PR #3. It computes float32
+              distances by expansion on uncentred coordinates and excludes self-pairs with
+              `dist > 0`. On CPU (472-475), coincident points stay in connectivities but are
+              dropped from distances.
+     Impact   At Xenium-scale coordinates, 276 of 3000 cells get self-loops. Edges are wrong:
+              286 against 212 true edges, with distances off by up to 2.5 units.
+     Action   Centre the coordinates and use float64. Mask i==j by index and zero rounding
+              residue. On CPU, drop only the diagonal from both matrices.
+     Verify   GPU vs CPU radius graph at coordinates +1e4. A duplicate-coordinate case must have
+              an empty diagonal and conn.nnz == dist.nnz.
+
+H10  graph/analysis.py:124, 172-187, 242              HIGH · FIX · open   [read]
+     Defect   nhood_enrichment counts are float32, so they saturate at 2^24. The GPU kernel
+              reads indptr/indices assuming CSR.
+     Impact   Above about 16.7M edges for one cluster pair, the z-scores are silently wrong.
+              CSC input gives transposed counts, COO input raises, and explicit zeros are counted
+              on GPU but not on CPU.
+     Action   Normalise the adjacency once: csr_matrix, eliminate_zeros, sum_duplicates.
+              Use int64 counts (CPU) and unsigned long long atomicAdd (GPU).
+     Verify   CSR, CSC, COO and explicit-zero inputs give equal counts; the counts dtype is
+              integer.
+```
+
+### 1c. Plots, I/O and graph transforms
+
+```
+H5   deconvolution/visualization.py:501-574, 1052    HIGH · FIX · open   [verified]
+     Defect   visualize_cell_type_pair matches spot groups (in propMat order) to coordinates and
+              LR scores (in obs order) by position. _prepare_interface does the same.
+     Impact   An IndexError when deconvolution dropped a spot. When the order differs, the plot is
+              wrong: only 10 of 17 "Both" spots were drawn in the right place.
+     Action   Reindex with _align_to_spots (as in PR #3). Reindex LR values by
+              LRNetworkScore_columns.
+     Verify   Reuse the existing _drop_first_spot / reversed-column fixtures.
+
+H7   graph/neighbors.py:561-581                       HIGH · FIX · open   [verified]
+     Defect   transform="cosine" takes the cosine of raw coordinate vectors, measured from the
+              origin.
+     Impact   Shifting the tissue by 1000 changes the weights by up to 0.28. The result does not
+              match squidpy, which uses cosine_similarity(adj); the maximum difference is 1.0.
+     Action   Use sklearn cosine_similarity(adj, dense_output=False).
+     Verify   Match sq.gr.spatial_neighbors(transform="cosine"); the result is translation-invariant.
+
+H8   io/writers.py:146-182                            HIGH · FIX · open   [verified]
+     Defect   export_to_spatialdata always crashes. With spatialdata 0.4.0 it fails with
+              "Column 'radius' not found". It also passes the wrong region/instance keys and uses
+              the wrong SpatialData constructor.
+     Impact   The documented export does not work at all.
+     Action   Add a radius column and obs region/cell_id, and call
+              SpatialData(shapes={..}, tables={..}).
+     Verify   Round-trip test with importorskip("spatialdata").
+
+H9   io/readers.py:384-401, 440-459                   HIGH · FIX · open   [verified]
+     Defect   With coord_file=None, read_spatial_csv/parquet load x_col/y_col as genes and set
+              no obsm.
+     Impact   var gets "x" and "y" as genes, and there are no coordinates.
+     Action   Pop x_col/y_col out of counts into obsm[spatial_key].
+     Verify   A CSV with x/y columns gives 2 genes and correct obsm (the same test for parquet).
+```
+
+### 1d. Segmentation and visualization
+
+```
+H11  segmentation/evaluation.py:190-212               HIGH · FIX · open   [verified]
+     Defect   With iou_threshold <= 0, greedy matching never ends: best_iou stays 0 and index -1
+              keeps being appended.
+     Impact   compute_segmentation_metrics hangs forever. In this review it returned in 0.9 s at
+              0.5 and had still not returned after 115 s at 0.0.
+     Action   Break when best_pred_idx < 0 or best_iou < threshold.
+     Verify   With threshold 0.0 the call returns TP=2 (run under a timeout).
+
+H12  visualization/plotting.py:227-234                HIGH · FIX · open   [verified]
+     Defect   With a single gene, spatial_heatmap wraps a 1x4 axes array into shape (1,1,4).
+     Impact   AttributeError for one gene with the default n_cols.
+     Action   plt.subplots(..., squeeze=False); drop the three reshape branches.
+     Verify   One gene gives 4 axes, 3 of them hidden.
+
+H13  segmentation/transcript.py:72-74, 292-298        HIGH · FIX · open   [read]
+     Defect   density[cid] is indexed by the raw cell ID. Out-of-bounds or NaN transcripts are
+              clipped onto the edge pixels.
+     Impact   IndexError for non-contiguous labels (for example after remove_edge_cells or a
+              tiled merge). Transcripts outside the image are counted for cells at the edge.
+     Action   Map IDs to positions. Assign out-of-bounds transcripts to 0.
+     Verify   A mask with id 5 does not raise; an off-image transcript gets cell 0.
+
+H14  segmentation/core.py:188; utils.py:164-244       HIGH · FIX · open   [read]
+     Defect   overlap == tile_size raises a range() ValueError. overlap > tile_size silently
+              returns an all-zero mask.
+     Impact   An empty segmentation with no error.
+     Action   Validate 0 <= overlap < tile_size. Splitting cells larger than the overlap is D-H1b.
+     Verify   overlap >= tile_size raises ValueError.
+
+H15  pyproject.toml:67; segmentation/models.py:93,142 HIGH · FIX · open   [unverified]
+     Defect   cellpose>=2.0 has no upper bound. This review believes Cellpose 4 removed
+              models.Cellpose and changed eval to return 3 values; cellpose is not installed here,
+              so that could not be checked.
+     Impact   A fresh `pip install spatial-gpu[segmentation]` may crash on the default model.
+     Action   Confirm against the cellpose 4 changelog, then pin cellpose>=2,<4 (or port).
+     Verify   A test with a stubbed cellpose.models module for the API shape the code calls.
+```
+
+### 1e. HIGH decisions
+
+```
+D-H1 segmentation/models.py:327-388                   HIGH · DECISION      [read]
+     Defect   The ensemble vote/union/intersection reduces masks to foreground and relabels them
+              with ndimage.label, so touching cells merge into one. A failing model is dropped
+              with only a warning.
+     Question Rewrite the ensemble as an instance-level consensus (behaviour change), or document
+              it as foreground-only? At minimum, record the dropped models in result.metadata.
+D-H1b segmentation tiling (merge_tiled_masks)
+     Question Cells larger than the overlap are split into two IDs. Change the merge rule
+              (behaviour change)?
+
+D-H2 benchmarks/pseudobulk.py:186-187, 289            HIGH · DECISION      [read]
+     Defect   Ground truth is the Dirichlet draw, not the realised cell_counts/n. Titration
+              rounding makes totals differ from n_cells_per_sample.
+     Question Switch the truth to the realised fractions? This changes published benchmark
+              numbers.
+
+D-H3 tests/test_deconvolution/test_integration.py, test_core.py:174-208   HIGH · DECISION
+     Defect   All 24 R-parity tests always skip, because /validation/ is gitignored and absent.
+              Even with the data present, they only check the R CSV files or use loose bounds.
+     Question Commit a small R reference fixture (a few hundred spots) and tighten the bounds,
+              or delete the data-only tests and document R parity as a manual check?
+```
+
+---
+
+## 2. MEDIUM · FIX
+
+### 2a. Deconvolution and SecAct
+
+```
+M1   deconvolution/core.py:1340-1345, 1455, 1562      [verified]
+     Defect   n_jobs>1 is slower: the closures capture the whole B, and joblib pickles it for
+              every batch. Measured 1.79 s with n_jobs=1 against 4.79 s with n_jobs=4.
+     Action   Use a module-level worker over spot chunks. Output is identical.
+     Verify   array_equal between n_jobs=1 and n_jobs=2.
+
+M2   tests/ (deconvolution)
+     Defect   No tests cover deconvolution_malignant, the custom-scRNA path, the LIHC/CHOL merge,
+              or the >20k-spot path (_infer_mal_large, chunked Stage 2). H1 and H2 both sit in
+              this untested code.
+     Action   Synthetic-Visium tests with LARGE_DATASET_THRESHOLD and CHUNK_SIZE monkeypatched.
+
+M3   deconvolution/extensions.py:442-545
+     Defect   The custom path copies four helpers. That duplication is why H2 is broken in both
+              places.
+     Action   Reuse the helpers. Output is identical.
+
+M4   deconvolution/secact.py:1343-1356                 [verified]
+     Defect   secact_survival_data(cutoff="median") puts NaN samples in the "low" group.
+     Action   Drop NaN first, as secact_coxph_regression does.
+     Verify   A NaN sample is in neither group.
+
+M5   deconvolution/visualization.py:690-724
+     Defect   visualize_distance_to_interface re-runs the permutation itself, with a different RNG
+              and without resampling, so the plotted P does not match the stored pvalue.
+     Action   Share one permutation helper with interaction.distance_to_interface.
+     Verify   The P in the title equals the stored pvalue.
+
+M6   deconvolution/visualization_secact.py:910-925, 1103
+     Defect   The arrow_color parameter is ignored (hard-coded "black").
+     Action   Use the parameter. The default stays "black", so default plots are unchanged.
+
+M7   deconvolution/secact.py:515-585, 782, 879
+     Defect   Velocity builds 2-3 dense n×n float64 arrays (about 20 GB each at 50k spots) and
+              densifies genes×cells to use a single gene.
+     Action   Use diag(expr)·W·diag(act) on sparse matrices and extract only the gene row.
+     Verify   Same arrows/points (allclose 1e-12), including duplicate gene names.
+
+M8   deconvolution/spatial_correlation.py:528-533
+     Defect   The GPU distance blocks are 5000 × n_spots dense, which is 24 GB or more at
+              Visium HD scale.
+     Action   Size the blocks from a memory budget, as done for the edge swap.
+
+M9   deconvolution/secact.py:464
+     Defect   secact_pattern_genes(n=0) silently returns the last pattern (index -1).
+     Action   Raise unless 1 <= n <= k.
+```
+
+### 2b. I/O and graph
+
+```
+M10  io/readers.py:298, 321, 397, 457                  [verified]
+     Defect   reindex silently gives cells that are missing from the metadata NaN coordinates
+              (MERSCOPE, CSV, parquet). The MERSCOPE metadata file is picked with an arbitrary
+              glob.
+     Action   Raise on missing IDs, as read_xenium does.
+
+M11  io/readers.py:226, 240-247 (read_cosmx)
+     Defect   Coordinates are read from exprMat, which has none. The index is synthetic, and
+              background cell_ID==0 rows are kept.
+     Action   Merge the metadata on (fov, cell_ID); index f"{fov}_{cell_ID}"; drop ID 0.
+              (needs a synthetic fixture)
+
+M12  io/readers.py:55-62 (read_visium)
+     Defect   obsm[spatial_key] is never set when spatial_key != "spatial".
+     Action   adata.obsm[spatial_key] = adata.obsm["spatial"].
+
+M13  graph/analysis.py:117,209,223; ripley.py:182,261,290; graph/utils.py:265;
+     core/gpu_ops.py:449; deconvolution/extensions.py:715,1316           [verified]
+     Defect   np.random.seed / cp.random.seed reset the process-wide RNG as a side effect.
+     Action   Use a local RandomState(seed). Output is bit-identical.
+     Verify   Global RNG state is unchanged after the call, and output matches a golden file.
+
+M14  graph/analysis.py:537-539                         [verified]
+     Defect   For n>1000, the betweenness centrality samples k=1000 without a seed, so results
+              are not reproducible.
+     Action   Pass a fixed seed.
+
+M15  graph/ripley.py:107-120, 185-198, 264-273         [verified]
+     Defect   An empty category crashes (zero-size min), and a single-cell category divides by 0.
+     Action   Skip categories with fewer than 2 points, with a warning.
+
+M16  core/backend.py:134, 194
+     Defect   The device_id setter re-detects the GPU, which switches the backend back to CUDA
+              after set_backend("cpu").
+     Action   Preserve _backend_type across the refresh.
+
+M17  core/array_utils.py:53-72, 190-200
+     Defect   cupyx sparse matrices are not recognised by is_gpu_array or to_cpu. This is latent:
+              no current caller passes one.
+     Action   Check cupyx.scipy.sparse.issparse and return .get().
+```
+
+### 2c. Segmentation, benchmarks and visualization
+
+```
+M18  segmentation/utils.py:80-117; evaluation.py:251-309; visualization/segmentation.py:148-156
+     Defect   Several loops are O(n_cells·H·W): one erosion per cell (compute_boundaries), an
+              IoU matrix comparing full images for every pair, and three full-image np.where calls
+              per cell in the overlay.
+     Action   Use a min/max filter for boundaries, np.unique over pair codes for overlaps, and a
+              colour LUT for the overlay. Output is identical (equality-tested against the old
+              loops).
+
+M19  visualization/plotting.py:113,172,262,...; visualization/segmentation.py:175,...
+     Defect   plt.savefig saves whichever figure is current, not ax.figure. The legend handles
+              draw onto gca().
+     Action   ax.figure.savefig(...); build the legend handles with Line2D.
+
+M20  visualization/plotting.py:94-116
+     Defect   NaN categories get the last palette colour. More than 20 categories wrap around.
+              A string palette indexes characters.
+     Action   Grey for NaN, a larger palette, and resolve named colormaps.
+
+M21  segmentation/evaluation.py:28 vs 231-236
+     Defect   SegmentationMetrics.iou is documented as "mean IoU" but is foreground IoU.
+     Action   Correct the docstring. The numbers are unchanged.
+
+M22  benchmarks/runner.py:180,188, 212-288
+     Defect   compare_backends leaves the global backend changed. Timing synchronises only the
+              null stream.
+     Action   try/finally to restore the backend; cp.cuda.Device().synchronize().
+
+M23  segmentation/core.py:448-451
+     Defect   segment_cells(tile_size=...) drops `channels`.
+     Action   Forward the argument. Output is unchanged when channels is None.
+```
+
+### 2d. Tests and infrastructure
+
+```
+M24  tests/ (GPU tests)
+     Defect   All 47 GPU tests skip in CI and nothing tracked runs them. A broken CuPy install
+              skips them silently.
+     Action   Track scripts/slurm_test_gpu.sh. Add SPATIALGPU_REQUIRE_GPU=1 so that GPU skips
+              fail instead.
+
+M25  tests/ (shared infrastructure)
+     Defect   There is no conftest.py. Tests flip the global backend without try/finally,
+              gpu_available() is copied 5 times, and the mock AnnData builders are copied 4 times.
+     Action   A conftest with an autouse fixture that restores the backend, plus shared helpers.
+
+M26  tests/test_deconvolution/test_spatial_correlation.py:100-153; test_secact.py:174-180, 262-271
+     Defect   No test checks Moran's I against a known value. Two SecAct tests cannot fail
+              except by raising.
+     Action   A closed-form Moran's I on the 5x5 grid fixture, and a planted pattern / CCC pair.
+
+M27  tests/test_real_datasets.py:12-45
+     Defect   The test downloads 10x data over the network at test time, has no marker, and
+              writes ./data into the repo.
+     Action   Add a `network` marker and deselect it in CI.
+
+M28  pyproject.toml:39-49; Dockerfile
+     Defect   Imports that are not declared as dependencies: statsmodels and matplotlib (at
+              module level), lifelines, pycirclize, pyarrow, spatialdata. Because of this, the T7
+              circle plot and survival analysis fail in the Docker image.
+     Action   Declare them (base or extras); install the [secact] extra in the image.
+
+M29  CONTRIBUTING.md:20-23
+     Defect   It says to run `pre-commit install`, but there is no .pre-commit-config.yaml, so
+              every commit is then blocked.
+     Action   Add a minimal config (black + ruff) or drop the step.
+
+M30  scripts/slurm_tutorial_t4t5_gpu.sh, _t7_gpu.sh, slurm_gen_figs_gpu_t1_t4_t5.sh
+     Defect   These request a GPU but never assert that the GPU backend is active. t7 runs
+              pip install at job time.
+     Action   Copy the is_gpu_active assert; check for the dependency instead of installing it.
+```
+
+---
+
+## 3. MEDIUM · DECISION
+
+| ID | Where | Question |
+|----|-------|----------|
+| D-M1 | `deconvolution/core.py:349-367, 541-600` | Above 20k spots the code requires a CNA signature, so PANCAN and expression-only cancer types raise, and `signature_type` is ignored. Fall back the same way as the small path? |
+| D-M2 | `deconvolution/extensions.py:490-496` | The custom-scRNA path skips the mouse→human conversion of ST counts. Should it convert? That depends on the species of the scRNA input. |
+| D-M3 | `deconvolution/extensions.py:766-779` | Malignant-state clustering uses ward.D2. Does R use ward.D? This needs the R source, which is not installed here. |
+| D-M4 | `graph/ripley.py:93, 212-218` | The per-category null is drawn in the category's own bounding box, not the tissue window (squidpy uses the tissue window). Changing this changes the results. |
+| D-M5 | `core/config.py` | Nothing reads most config fields (compute.*, graph.*, segmentation.*). Wire them up, or document them as reserved? |
+| D-M6 | `graph/neighbors.py:24-103`; `analysis.py:454-459` | Squidpy divergences: `coord_type="grid"` and `n_rings` are ignored, `percentile` has different semantics, and `interaction_matrix` is normalised differently. Implement squidpy's behaviour, or raise NotImplementedError? |
+| D-M7 | `segmentation/utils.py:145-159` | Circularity comes out above 1 (pixel-count perimeter). Change the estimator, or document the bias? |
+| D-M8 | `segmentation/models.py:245-248` | StarDist skips normalisation for float32 input outside 0-1. Add percentile normalisation (changes outputs)? |
+| D-M9 | public signatures | Parameters that are accepted but ignored: `assign_transcripts_to_cells(adata)`, `segment_transcripts(gene_col)`, `show_boundaries(linewidth)`, `read_cosmx(region)`, `read_spatial_*(cell_col)`, `n_jobs`, `scale_factor`, `knn_graph(return_distance)`. Document them as ignored, or deprecate them? |
+| D-M10 | `scripts/` (about 19 files) | The T8 bulk-benchmark scripts are orphaned: their drivers were deleted in 9a3be37. Delete them, or move them to a branch? |
+| D-M11 | `docs/generate_*.py` | These duplicate `docs/run_full_tutorial_*`, and one is unreferenced. Delete them and point the SLURM script at `run_full_tutorial_*`? |
+| D-M12 | `benchmarks/runner.py:331-418` | `benchmark_suite` writes unseeded random `cluster` labels into the caller's adata. Seed them, or work on a copy? |
+
+---
+
+## 4. LOW
+
+### 4a. LOW · FIX (output-identical cleanups)
+
+- **L1 · dead code**
+  - `secact.py`:
+    - the double `expr @ weights` (269-274)
+    - the unused `sil_scores`
+    - the no-op `w_sub` slice (565)
+  - `graph/`:
+    - bare `get_backend()` calls
+    - the `coords.shape[0]` no-op
+    - always-true mode checks
+    - the dead `uns` branch in `get_spatial_coords`
+  - `pseudobulk._collapse_to_level1`
+  - identical branches: `models.py:135-139`, `extensions.py:1281-1284`
+  - the dead `io.py` sparse-DataFrame branch
+  - `_remove_nan_spots`: its isinstance check is always true
+- **L2 · deduplication**
+  - one shared signature-candidate list (`core.py:432-441` and `reference.py:202-211`, the mechanical
+    duplicate)
+  - one shared SecAct expression-prep, reused 4 times
+  - `secact_spatial_ccc`'s two direction blocks become one loop
+  - one kNN sparse-assembly helper
+  - one Ripley K-count helper
+  - Stage-1 index, normalise and mal-ref helpers
+  - the rotated-marker loop, used 3 times
+  - a `benchmark_suite` dispatch table
+- **L3 · constants and diagnostics**
+  - Name the magic numbers 1e-5, 2e-5 and 0.01, and the degenerate-spot rule that 6 solvers repeat.
+  - `_qp_box_sum_ipm` should warn if it has not converged.
+- **L4 · smaller defects**
+  - `reference.py:71-78`: a dead `safe_name`, `import re` inside a loop, and missing signature files
+    skipped silently.
+  - `write_spatial_csv` crashes on 1-D or 4-D coordinates.
+  - `_vst_normalize_python` copies all of `uns`.
+  - `secact_spatial_ccc` reuses a stale `ccc_SP`.
+  - `signal_mode` in the velocity plot is only a label; warn when it does not match.
+- **L5 · CI and configuration**
+  - `ci.yml` overrides black's target and leaves black/ruff unpinned.
+  - `addopts --cov` breaks a plain `pytest`; add `--strict-markers`.
+  - The ruff ignore comments still say "needs 3.10+".
+  - About 27 dead `.gitignore` entries.
+  - `segment_batch`: its tqdm total is off by one.
+
+### 4b. LOW · DECISION
+
+- **D-L1 · public functions that nothing uses** (not in any `__init__`; no production caller). Deprecate,
+  then remove?
+  - `gpu_bipartite_edge_swap`: duplicates the CPU swap and is superseded by the batch version
+  - `gpu_nnls_batch`, `gpu_solve_qp_batch`
+  - `graph.utils.{compute_graph_laplacian, subsample_graph, graph_connected_components, filter_edges_by_distance}`.
+    The last one raises IndexError on mismatched sparsity, and the Laplacian differs from scipy.
+  - `array_utils.{ensure_contiguous, as_float32, as_float64, chunked_operation, sparse_to_dense_chunked}`
+  - `format_benchmark_results` (broken), `segment_batch`, `EnsembleModel`, `transcript_density`,
+    `expand_masks`, `compare_segmentations`
+- **D-L2 · `cormat`**: with a multi-column `Y` it silently uses only the first column. Raise, or
+  document it?
+- **D-L3 · `gene_set_score`**: re-running it concatenates duplicate set rows. Mirror R's `rbind`, or
+  replace the rows?
+- **D-L4 · `sc_counts`**: the signatures accept `np.ndarray`, but `generate_ref` rejects it. Drop it
+  from the type hints?
+- **D-L5 · Visium x-flip**: the flip reads a key that is never set (`uns['spacet']['platform']`). Fix
+  the key (which changes plot orientation), or delete the flip?
+- **D-L6 · colour shuffles**: the segmentation overlay and boundary colour shuffles reset the global
+  RNG and give different colours on every run.
+
+### 4c. LOW · KEEP
+
+- **K1 · many parameters on public entry points.** For example `deconvolution_matched_scrnaseq`
+  (12 parameters, about 170 lines), `generate_ref`, and the plotting functions.
+  Reason: the public API is frozen and these functions read linearly. Splitting them internally gives
+  no concrete gain.
+- **K2 · private `_run_level1/2_*` functions with 13-14 parameters.**
+  Reason: private, linear, called once.
+- **K3 · magic-value comparisons** (73 PLR2004 hits).
+  Reason: mostly shape and dimension checks (`ndim == 2`). Only L3's numeric thresholds deserve names.
+- **K4 · blind except at `core/backend.py:145`.**
+  Reason: a deliberate fallback to CPU, because CUDA error types vary; it warns with the message.
+  Add `# noqa: BLE001` with that reason.
+- **K5 · ERA001 hits at `secact.py:342` and `visualization_secact.py:485`.**
+  Reason: false positives; these are prose comments. The genuinely commented-out `# ROCM` line at
+  `backend.py:24` is in L1.
+- **K6 · large tracked files** (`docs/figures/*.html`/`.gif`, `combRef_refProfiles.csv`).
+  Reason: the Pages tutorials embed them, and the CSV is runtime data.
+- **K7 · visualization smoke tests that only assert a figure exists.**
+  Reason: plots, not a numeric path.
+- **K8 · `get_cancer_signature` matches on substrings.**
+  Reason: probably mirrors R's `grepl`; record it, don't change it.
+- **K9 · `Backend.get_cugraph` and `memory_info`.**
+  Reason: small methods on an exported class.
+
+---
+
+## 5. Public functions with no test
+
+- **deconvolution:**
+  - `secact_inference`
+  - `deconvolution_malignant`, `deconvolution_malignant_custom_scrnaseq`
+  - `combine_interface`
+  - `secact_signaling_velocity_scst`
+  - `visualize_distance_to_interface`
+  - `visualize_secact_{circle, sankey, velocity_scst, survival}`
+- **io:** every reader except `read_xenium`, and every writer
+- **segmentation:**
+  - `segment_cells`, `segment_nuclei`
+  - `CellSegmenter`, `CellposeModel`, `StarDistModel`
+  - `segment_transcripts`, `assign_transcripts_to_cells`
+  - `evaluate_segmentation`
+- **graph:** `get_spatial_coords`, `adjacency_to_edge_list`, `edge_list_to_adjacency`
+- **visualization:**
+  - `spatial_heatmap`
+  - `interaction_matrix_plot`, `ripley_plot`
+  - `segmentation_overlay`, `show_masks`, `show_boundaries`
+- **benchmarks:** `compare_backends`, `benchmark_suite`, `generate_synthetic_data`,
+  `generate_spatial_clusters`
+
+---
+
+## 6. Proposed fix order
+
+1. **Pass 1a — HIGH FIX** (H1–H14): one atomic commit per item, each with a test that fails first.
+   H3, H4, H6 and H10 also get a GPU job on L40S/H200.
+2. **Pass 1b — MEDIUM FIX** (M1–M30), grouped by module.
+3. **Pass 1c — LOW FIX** (L1–L5), as output-identical refactors.
+4. **H15** after the cellpose 4 API has been confirmed.
+5. **DECISION items** only after the maintainer answers.
+
+**Stopping rule** (from the FlashReg practice): after pass 1, run a diff-scoped re-scan. Stop when it
+finds no MEDIUM or HIGH FIX, at most 2 further passes.
