@@ -270,3 +270,26 @@ class TestMoranValues:
         assert res.loc["g2_g3", "p.Moran_I"] == pytest.approx(
             self._textbook_moran(X[2], X[3], W), rel=1e-10
         )
+
+
+def test_rbf_triplets_chunking_does_not_change_weights():
+    """M8: blocks sized from a memory budget give the same weights."""
+    from scipy import sparse
+
+    from spatialgpu.deconvolution.spatial_correlation import _rbf_triplets_gpu
+
+    rng = np.random.default_rng(0)
+    coords = rng.uniform(0, 2000, (700, 2))
+    n = len(coords)
+    full = sparse.csr_matrix(
+        (lambda r, c, v: (v, (r, c)))(*_rbf_triplets_gpu(coords, n, 200, 100, xp=np)),
+        shape=(n, n),
+    )
+    tiny = sparse.csr_matrix(
+        (lambda r, c, v: (v, (r, c)))(
+            *_rbf_triplets_gpu(coords, n, 200, 100, xp=np, max_bytes=20 * n * 8 * 4)
+        ),
+        shape=(n, n),
+    )
+    assert full.nnz > 0
+    assert (full != tiny).nnz == 0

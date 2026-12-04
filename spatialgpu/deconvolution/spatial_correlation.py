@@ -518,11 +518,13 @@ def _store_result(adata: ad.AnnData, mode: str, result_df: pd.DataFrame) -> None
     adata.uns[UNS_SPACET][KEY_SPATIAL_CORR][mode] = result_df
 
 
-def _rbf_triplets_gpu(coords, n_spots, radius, sigma, xp=None):
+def _rbf_triplets_gpu(coords, n_spots, radius, sigma, xp=None, max_bytes=2 << 30):
     """GPU radius search for cal_weights: COO (rows, cols, RBF weights).
 
     ``xp`` is the array module (CuPy by default; NumPy runs the same code on
-    CPU, which the tests use).
+    CPU, which the tests use). Rows are processed in blocks sized so the
+    block's float64 distances and masks stay within about ``max_bytes``
+    (a fixed 5000-row block needed 24+ GB at Visium HD scale).
     """
     if xp is None:
         import cupy as xp
@@ -531,7 +533,8 @@ def _rbf_triplets_gpu(coords, n_spots, radius, sigma, xp=None):
     from spatialgpu.core.gpu_ops import gpu_cdist
 
     coords_gpu = cp.asarray(coords)
-    chunk_size = min(5000, n_spots)
+    # ~4 block-sized float64/bool arrays live at once (distances, mask, temps)
+    chunk_size = int(max(1, min(n_spots, max_bytes // (n_spots * 8 * 4))))
     rows_list, cols_list, vals_list = [], [], []
 
     for i in range(0, n_spots, chunk_size):
