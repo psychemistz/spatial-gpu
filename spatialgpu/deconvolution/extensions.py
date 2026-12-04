@@ -535,6 +535,7 @@ def deconvolution_malignant_custom_scrnaseq(
     # Update adata
     deconv[KEY_PROPMAT] = prop_mat_merged
     deconv[KEY_MALREF] = ref_new
+    _record_malignant_states(deconv, malignant, list(new_rows.index))
     adata.uns[UNS_SPACET][KEY_DECONV] = deconv
     adata.uns[UNS_SPACET][KEY_PROPMAT_COLS] = list(prop_mat_merged.index)
     adata.obsm[OBSM_SPACET_PROPMAT] = prop_mat_merged.T.reindex(adata.obs_names).values
@@ -941,6 +942,20 @@ def _prepare_known_fractions(
     return mal_prop_known, mal_ref_known
 
 
+def _record_malignant_states(
+    deconv: dict, malignant: str, state_names: list[str]
+) -> None:
+    """Record the new states under ``malignant`` in a copy of Ref's lineage tree.
+
+    _validate_malignant_inputs refuses a second split when the lineage already
+    lists more than one state; without this record a second call duplicated
+    the state rows in propMat.
+    """
+    ref = dict(deconv[KEY_REF])
+    ref["lineageTree"] = {**ref["lineageTree"], malignant: list(state_names)}
+    deconv[KEY_REF] = ref
+
+
 def _merge_and_store_results(
     adata: ad.AnnData,
     deconv: dict,
@@ -953,6 +968,7 @@ def _merge_and_store_results(
     prop_mat_merged = pd.concat([res_deconv, new_rows])
 
     deconv[KEY_PROPMAT] = prop_mat_merged
+    _record_malignant_states(deconv, malignant, list(new_rows.index))
     adata.uns[UNS_SPACET][KEY_DECONV] = deconv
     adata.uns[UNS_SPACET][KEY_PROPMAT_COLS] = list(prop_mat_merged.index)
     adata.obsm[OBSM_SPACET_PROPMAT] = prop_mat_merged.T.reindex(adata.obs_names).values

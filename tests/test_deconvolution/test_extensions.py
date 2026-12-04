@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from spatialgpu.deconvolution.extensions import generate_ref
 
@@ -64,3 +65,48 @@ def test_de_fdr_adjusts_over_all_genes():
     g1 = np.r_[np.ones(n_cells, bool), np.zeros(n_cells, bool)]
     markers = _de_ttest_python(noise, genes, g1, ~g1, n_top=500)
     assert "DE" not in markers
+
+
+@pytest.fixture(scope="module")
+def tumour_rich_deconvolved(tmp_path_factory):
+    """Synthetic Visium (10x10) with 60 spots 85% malignant, deconvolved."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from _synthetic_visium import make_counts, make_truth, write_visium_dir
+
+    import spatialgpu.deconvolution as spacet
+
+    truth = make_truth(n_rows=10, n_cols=10, seed=1)
+    mal = np.where(np.arange(truth.shape[1]) < 60, 0.85, 0.05)
+    truth.iloc[1:] = truth.iloc[1:].div(truth.iloc[1:].sum(), axis=1) * (1 - mal)
+    truth.loc["Malignant"] = mal
+    d = write_visium_dir(make_counts(truth, seed=1), tmp_path_factory.mktemp("v"))
+    adata = spacet.quality_control(spacet.create_spacet_object_10x(str(d)))
+    return spacet.deconvolution(adata, cancer_type="BRCA")
+
+
+class TestMalignantStatesRecorded:
+    """H2: malignant states are recorded so a second call is refused."""
+
+    def test_states_recorded_in_lineage_tree(self, tumour_rich_deconvolved):
+        import spatialgpu.deconvolution as spacet
+
+        adata = spacet.deconvolution_malignant(tumour_rich_deconvolved.copy())
+        deconv = adata.uns["spacet"]["deconvolution"]
+        states = [
+            i for i in deconv["propMat"].index if i.startswith("Malignant cell state")
+        ]
+        assert len(states) >= 2
+        assert deconv["Ref"]["lineageTree"]["Malignant"] == states
+
+    def test_second_call_raises_instead_of_duplicating(self, tumour_rich_deconvolved):
+        import spatialgpu.deconvolution as spacet
+
+        adata = spacet.deconvolution_malignant(tumour_rich_deconvolved.copy())
+        with pytest.raises(ValueError, match="multiple malignant cell states"):
+            spacet.deconvolution_malignant(adata)
+        assert (
+            not adata.uns["spacet"]["deconvolution"]["propMat"].index.duplicated().any()
+        )
