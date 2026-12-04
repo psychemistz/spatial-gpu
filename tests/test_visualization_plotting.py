@@ -108,3 +108,39 @@ class TestCategoricalColours:
         assert len(ax_other.collections) == 0
         assert ax.get_legend() is not None
         plt.close(fig)
+
+
+class TestSaveTargetsOwnFigure:
+    """M19: save= writes the figure that holds `ax`, not the current figure."""
+
+    @staticmethod
+    def _record_saves(monkeypatch):
+        from matplotlib.figure import Figure
+
+        saved = []
+        monkeypatch.setattr(Figure, "savefig", lambda self, *a, **k: saved.append(self))
+        return saved
+
+    def test_spatial_scatter(self, adata, monkeypatch, tmp_path):
+        import spatialgpu as sp
+
+        saved = self._record_saves(monkeypatch)
+        fig1, ax1 = plt.subplots()
+        fig2 = plt.figure()  # becomes the current figure
+        sp.viz.spatial_scatter(adata, color="g0", ax=ax1, save=str(tmp_path / "a.png"))
+        assert saved == [fig1]
+        plt.close(fig1)
+        plt.close(fig2)
+
+    def test_show_masks(self, monkeypatch, tmp_path):
+        import spatialgpu as sp
+
+        saved = self._record_saves(monkeypatch)
+        masks = np.zeros((10, 10), dtype=int)
+        masks[2:5, 2:5] = 1
+        fig1, ax1 = plt.subplots()
+        fig2 = plt.figure()
+        sp.viz.show_masks(masks, ax=ax1, save=str(tmp_path / "m.png"))
+        assert saved == [fig1]
+        plt.close(fig1)
+        plt.close(fig2)

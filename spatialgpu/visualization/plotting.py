@@ -204,7 +204,7 @@ def spatial_scatter(
         ax.set_title(title)
 
     if save:
-        plt.savefig(save, dpi=150, bbox_inches="tight")
+        ax.figure.savefig(save, dpi=150, bbox_inches="tight")
 
     return ax
 
@@ -288,7 +288,7 @@ def spatial_heatmap(
     plt.tight_layout()
 
     if save:
-        plt.savefig(save, dpi=150, bbox_inches="tight")
+        fig.savefig(save, dpi=150, bbox_inches="tight")
 
     return fig
 
@@ -382,7 +382,7 @@ def nhood_enrichment_plot(
     ax.set_title(f"Neighborhood enrichment ({mode})")
 
     if save:
-        plt.savefig(save, dpi=150, bbox_inches="tight")
+        ax.figure.savefig(save, dpi=150, bbox_inches="tight")
 
     return ax
 
@@ -467,7 +467,7 @@ def co_occurrence_plot(
     plt.tight_layout()
 
     if save:
-        plt.savefig(save, dpi=150, bbox_inches="tight")
+        ax.figure.savefig(save, dpi=150, bbox_inches="tight")
 
     return ax
 
@@ -542,7 +542,7 @@ def interaction_matrix_plot(
     ax.set_title("Cell-cell interaction matrix")
 
     if save:
-        plt.savefig(save, dpi=150, bbox_inches="tight")
+        ax.figure.savefig(save, dpi=150, bbox_inches="tight")
 
     return ax
 
@@ -627,6 +627,6 @@ def ripley_plot(
     ax.legend()
 
     if save:
-        plt.savefig(save, dpi=150, bbox_inches="tight")
+        ax.figure.savefig(save, dpi=150, bbox_inches="tight")
 
     return ax
