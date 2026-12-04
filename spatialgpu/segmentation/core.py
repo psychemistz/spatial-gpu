@@ -179,6 +179,14 @@ class BaseSegmentationModel(ABC):
         """
         from spatialgpu.segmentation.utils import merge_tiled_masks
 
+        # The tile stride is tile_size - overlap: it must be positive, otherwise
+        # range() raises (stride 0) or yields no tiles (an all-zero mask).
+        if not 0 <= overlap < tile_size:
+            raise ValueError(
+                f"overlap must satisfy 0 <= overlap < tile_size; got "
+                f"overlap={overlap}, tile_size={tile_size}."
+            )
+
         h, w = image.shape[:2]
 
         # Compute tile positions

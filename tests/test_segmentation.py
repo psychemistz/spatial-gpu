@@ -1,6 +1,7 @@
 """Tests for cell segmentation."""
 
 import numpy as np
+import pytest
 
 
 class TestSegmentationResult:
@@ -247,6 +248,47 @@ class TestMetricsThresholdEdgeCases:
         )
         assert metrics.n_true_positive == 2
         assert metrics.precision == 1.0
+
+
+class TestSegmentTiledValidation:
+    """segment_tiled rejects overlap >= tile_size instead of failing silently (H14)."""
+
+    @staticmethod
+    def _stub_model():
+        from scipy import ndimage
+
+        from spatialgpu.segmentation.core import (
+            BaseSegmentationModel,
+            SegmentationResult,
+        )
+
+        class Threshold(BaseSegmentationModel):
+            name = "threshold"
+
+            def segment(self, image, diameter=None, **kwargs):
+                labels, _ = ndimage.label(image > 0)
+                return SegmentationResult.from_masks(labels, model_name=self.name)
+
+        return Threshold(device="cpu")
+
+    @staticmethod
+    def _image():
+        img = np.zeros((64, 64))
+        img[20:30, 20:30] = 1.0
+        return img
+
+    @pytest.mark.parametrize("overlap", [16, 20, -1])
+    def test_invalid_overlap_raises(self, overlap):
+        with pytest.raises(ValueError, match="overlap"):
+            self._stub_model().segment_tiled(
+                self._image(), tile_size=16, overlap=overlap, show_progress=False
+            )
+
+    def test_valid_overlap_finds_cell(self):
+        result = self._stub_model().segment_tiled(
+            self._image(), tile_size=32, overlap=8, show_progress=False
+        )
+        assert result.masks.max() >= 1
 
 
 class TestMergeTiledMasks:
