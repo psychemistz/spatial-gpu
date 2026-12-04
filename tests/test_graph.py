@@ -540,3 +540,27 @@ class TestNhoodCounts:
             base, "cluster", n_perms=3, seed=0, copy=True, show_progress=False
         )
         assert count.sum() == csr.nnz - 5
+
+
+def test_betweenness_reproducible_on_large_graph():
+    """M14: betweenness samples k=1000 nodes above 1000 cells; must be seeded."""
+    import anndata as ad
+    import pandas as pd
+
+    import spatialgpu as sp
+
+    rng = np.random.default_rng(0)
+    n = 1100
+    a = ad.AnnData(
+        X=np.zeros((n, 1)), obs=pd.DataFrame(index=[f"c{i}" for i in range(n)])
+    )
+    a.obs["cluster"] = pd.Categorical(rng.choice(["A", "B"], n))
+    a.obsm["spatial"] = rng.uniform(0, 300, (n, 2))
+    sp.graph.spatial_neighbors(a, n_neighbors=6)
+    r1 = sp.graph.centrality_scores(
+        a, "cluster", score_types=("betweenness",), copy=True
+    )
+    r2 = sp.graph.centrality_scores(
+        a, "cluster", score_types=("betweenness",), copy=True
+    )
+    np.testing.assert_array_equal(r1["betweenness"], r2["betweenness"])

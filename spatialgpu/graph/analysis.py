@@ -537,8 +537,10 @@ def centrality_scores(
 
     if "betweenness" in score_types:
         k = min(1000, n_cells)
+        # Above 1000 cells networkx samples k source nodes; a fixed seed keeps
+        # the result reproducible (nx uses a local generator for it).
         betweenness = np.fromiter(
-            nx.betweenness_centrality(G, k=k).values(),
+            nx.betweenness_centrality(G, k=k, seed=0).values(),
             dtype=np.float64,
             count=n_cells,
         )
