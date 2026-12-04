@@ -56,3 +56,50 @@ def test_backend_restored_between_tests_part2():
 
     expected = GPU_AVAILABLE  # "auto" -> GPU iff usable
     assert sp.get_backend().is_gpu_active == expected
+
+
+# Import name -> acceptable distribution names (first match is enough)
+_DIST_FOR_IMPORT = {
+    "sklearn": ["scikit-learn"],
+    "cupy": ["cupy-cuda12x", "cupy-cuda11x"],
+    "cupyx": ["cupy-cuda12x", "cupy-cuda11x"],
+    "cuml": ["cuml-cu12", "cuml-cu11"],
+    "cugraph": ["cugraph-cu12", "cugraph-cu11"],
+}
+
+
+def test_every_third_party_import_is_declared():
+    """M28: each package imported by spatialgpu is a declared (optional) dependency."""
+    import ast
+    import re
+
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:  # Python 3.10
+        tomllib = pytest.importorskip("tomli")
+
+    meta = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]
+    declared = set()
+    for spec in meta["dependencies"] + [
+        s for extra in meta["optional-dependencies"].values() for s in extra
+    ]:
+        name = re.split(r"[<>=!~\[; ]", spec, maxsplit=1)[0].strip().lower()
+        declared.add(name)
+
+    imported = set()
+    for f in (REPO / "spatialgpu").rglob("*.py"):
+        for node in ast.walk(ast.parse(f.read_text())):
+            if isinstance(node, ast.Import):
+                imported |= {a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                imported.add(node.module.split(".")[0])
+    third_party = {
+        m for m in imported if m not in sys.stdlib_module_names and m != "spatialgpu"
+    }
+
+    missing = sorted(
+        m
+        for m in third_party
+        if not any(d in declared for d in _DIST_FOR_IMPORT.get(m, [m.lower()]))
+    )
+    assert not missing, f"imported but not declared in pyproject.toml: {missing}"

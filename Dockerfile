@@ -264,7 +264,7 @@ RUN pip3 install --no-cache-dir "secactpy>=0.2.3"
 # from GitHub's current main
 COPY pyproject.toml README.md LICENSE /opt/spatial-gpu/
 COPY spatialgpu /opt/spatial-gpu/spatialgpu
-RUN pip3 install --no-cache-dir /opt/spatial-gpu
+RUN pip3 install --no-cache-dir "/opt/spatial-gpu[secact]"
 
 # Verify Python installation
 ARG USE_GPU

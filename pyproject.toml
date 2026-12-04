@@ -42,6 +42,10 @@ dependencies = [
     "scikit-learn>=1.0",
     "networkx>=2.6",
     "tqdm>=4.62",
+    # imported at module level by spatialgpu.deconvolution
+    "statsmodels>=0.13",
+    "matplotlib>=3.5",
+    "joblib>=1.0",
 ]
 
 [project.optional-dependencies]
@@ -71,9 +75,17 @@ segmentation = [
 ]
 secact = [
     "secactpy>=0.2.3",
+    "lifelines>=0.27",  # survival analysis (secact_coxph_regression, KM plots)
+    "pycirclize>=1.0",  # visualize_secact_circle
+]
+io = [
+    "pyarrow>=10",  # Visium HD tissue_positions.parquet, read_spatial_parquet
+    "spatialdata>=0.2",  # export_to_spatialdata
+    "geopandas>=0.12",
+    "shapely>=2.0",
 ]
 all = [
-    "spatial-gpu[cuda,visualization,segmentation,secact]",
+    "spatial-gpu[cuda,visualization,segmentation,secact,io]",
 ]
 dev = [
     "pytest>=7.0",
