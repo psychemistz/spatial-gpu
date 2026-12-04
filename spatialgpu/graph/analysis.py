@@ -253,15 +253,18 @@ def co_occurrence(
     adata: ad.AnnData,
     cluster_key: str,
     spatial_key: str = "spatial",
-    interval: Sequence[float] | None = None,
-    n_splits: int = 50,
+    interval: int | Sequence[float] | None = None,
+    n_splits: int | None = None,
     copy: bool = False,
     show_progress: bool = True,
 ) -> tuple[NDArray, NDArray] | None:
     """
     Compute spatial co-occurrence with GPU acceleration.
 
-    This is a drop-in replacement for `squidpy.gr.co_occurrence`.
+    Same definition as `squidpy.gr.co_occurrence`: for each distance
+    threshold ``t`` (cumulative, ``d <= t``) and clusters ``a``, ``b``, the
+    score is ``P(a | b within t) / P(a)`` over ordered pairs of distinct
+    cells.
 
     Parameters
     ----------
@@ -272,16 +275,21 @@ def co_occurrence(
     spatial_key
         Key in `adata.obsm` containing spatial coordinates.
     interval
-        Distance interval (min, max) for analysis.
+        Distance thresholds (sorted; the first is only the lower edge, as in
+        squidpy), or an int number of thresholds spanning squidpy's default
+        range. Default: 50 thresholds, as squidpy.
     n_splits
-        Number of distance bins.
+        Number of distance bins when ``interval`` is not given
+        (``n_splits + 1`` thresholds over squidpy's default range).
     copy
         Return results instead of storing in adata.
 
     Returns
     -------
-    If `copy=True`, returns (occurrence, interval) arrays.
-    Otherwise stores in `adata.uns[f'{cluster_key}_co_occurrence']`.
+    If `copy=True`, returns ``(occ, interval)``: ``occ`` has shape
+    ``(n_clusters, n_clusters, len(interval) - 1)``.
+    Otherwise stores ``{"occ", "interval", "categories"}`` in
+    `adata.uns[f'{cluster_key}_co_occurrence']`.
 
     Examples
     --------
@@ -293,164 +301,111 @@ def co_occurrence(
     from spatialgpu.core.backend import get_backend
     from spatialgpu.graph.utils import get_cluster_codes, get_spatial_coords
 
-    backend = get_backend()
-
-    coords = get_spatial_coords(adata, spatial_key=spatial_key)
-
-    # Get cluster labels
+    coords = np.asarray(get_spatial_coords(adata, spatial_key=spatial_key))
     categories, cluster_idx = get_cluster_codes(adata, cluster_key)
-
     n_clusters = len(categories)
 
-    # Determine interval
     if interval is None:
-        # Auto-compute based on data extent
-        dists = np.linalg.norm(coords - coords.mean(axis=0), axis=1)
-        interval = (0, np.percentile(dists, 95) * 2)
-
-    # Create distance bins
-    bins = np.linspace(interval[0], interval[1], n_splits + 1)
-    bin_centers = (bins[:-1] + bins[1:]) / 2
-
-    if backend.is_gpu_active:
-        occurrence = _co_occurrence_gpu(
-            coords, cluster_idx, n_clusters, bins, show_progress
-        )
+        interval = 50 if n_splits is None else n_splits + 1
+    if isinstance(interval, (int, np.integer)):
+        t_min, t_max = _co_occurrence_default_range(coords)
+        interval = np.linspace(t_min, t_max, num=int(interval))
     else:
-        occurrence = _co_occurrence_cpu(
-            coords, cluster_idx, n_clusters, bins, show_progress
-        )
+        interval = np.sort(np.asarray(interval, dtype=np.float64))
+    if len(interval) < 2:
+        raise ValueError(f"interval needs >= 2 thresholds, got {len(interval)}.")
+
+    if get_backend().is_gpu_active:
+        import cupy as xp
+    else:
+        xp = np
+    counts = _co_occurrence_counts(
+        coords, cluster_idx, n_clusters, interval[1:], xp, show_progress
+    )
+    occurrence = _co_occurrence_ratio(counts)
 
     if copy:
-        return occurrence, bin_centers
+        return occurrence, interval
 
     adata.uns[f"{cluster_key}_co_occurrence"] = {
-        "occurrence": occurrence,
-        "interval": bin_centers,
+        "occ": occurrence,
+        "interval": interval,
         "categories": categories,
     }
     return None
 
 
-def _co_occurrence_gpu(
+def _co_occurrence_default_range(coords: NDArray) -> tuple[float, float]:
+    """squidpy's ``_find_min_max``: threshold range from coordinate sums."""
+    coord_sum = coords.sum(axis=1)
+    min_idx, min_idx2 = np.argpartition(coord_sum, 2)[:2]
+    max_idx = np.argmax(coord_sum)
+    t_max = np.linalg.norm(coords[min_idx] - coords[max_idx]) / 2.0
+    t_min = np.linalg.norm(coords[min_idx] - coords[min_idx2])
+    return float(t_min), float(t_max)
+
+
+def _co_occurrence_counts(
     coords: NDArray,
     cluster_idx: NDArray,
     n_clusters: int,
-    bins: NDArray,
-    show_progress: bool,
+    thresholds: NDArray,
+    xp=np,
+    show_progress: bool = False,
+    max_elements: int = 50_000_000,
 ) -> NDArray:
-    """GPU implementation of co-occurrence."""
-    import cupy as cp
+    """Ordered pairs (i != j) of cluster (a, b) with distance <= each threshold.
 
-    from spatialgpu.core.array_utils import to_cpu, to_gpu
-
+    Returns float64 counts of shape (n_clusters, n_clusters, n_thresholds).
+    Runs on NumPy or CuPy (``xp``); distances are float64. Rows are processed
+    in chunks of ``max_elements // n_cells`` to bound memory.
+    """
     n_cells = len(cluster_idx)
-    n_bins = len(bins) - 1
-
-    coords_gpu = to_gpu(coords.astype(np.float32))
-    cluster_idx_gpu = to_gpu(cluster_idx.astype(np.int32))
-    bins_gpu = to_gpu(bins.astype(np.float32))
-
-    occurrence = cp.zeros((n_clusters, n_clusters, n_bins), dtype=cp.float32)
-    counts = cp.zeros(n_bins, dtype=cp.float32)
-
-    # Process in chunks to manage memory
-    chunk_size = min(5000, n_cells)
-
-    # Pre-compute loop-invariant arrays
-    cluster_range_gpu = cp.arange(n_clusters, dtype=cp.int32)
-    all_onehot_gpu = (cluster_idx_gpu[:, None] == cluster_range_gpu[None, :]).astype(
-        cp.float32
+    chunk_size = max(1, max_elements // max(n_cells, 1))
+    n_thr = len(thresholds)
+    pts = xp.asarray(coords, dtype=xp.float64)
+    onehot = xp.asarray(
+        cluster_idx[:, None] == np.arange(n_clusters)[None, :], dtype=xp.float64
     )
-    all_sq = cp.sum(coords_gpu**2, axis=1, keepdims=True).T
+    thr_sq = xp.asarray(np.asarray(thresholds, dtype=np.float64) ** 2)
+    per_bin = xp.zeros((n_thr, n_clusters, n_clusters), dtype=xp.float64)
 
-    iterator = range(0, n_cells, chunk_size)
+    starts = range(0, n_cells, chunk_size)
     if show_progress:
-        iterator = tqdm(list(iterator), desc="Computing co-occurrence")
+        starts = tqdm(list(starts), desc="Computing co-occurrence")
+    for start in starts:
+        end = min(start + chunk_size, n_cells)
+        diff = pts[start:end, None, :] - pts[None, :, :]
+        d2 = (diff * diff).sum(axis=2)
+        d2[xp.arange(end - start), xp.arange(start, end)] = xp.inf  # i != j
+        # First threshold each pair falls under; n_thr means "none"
+        first = xp.searchsorted(thr_sq, d2, side="left")
+        for r in range(n_thr):
+            in_bin = (first == r).astype(xp.float64)
+            per_bin[r] += onehot[start:end].T @ in_bin @ onehot
 
-    for i in iterator:
-        end_i = min(i + chunk_size, n_cells)
-        chunk_coords = coords_gpu[i:end_i]
-        chunk_clusters = cluster_idx_gpu[i:end_i]
-
-        chunk_sq = cp.sum(chunk_coords**2, axis=1, keepdims=True)
-        dists_sq = chunk_sq + all_sq - 2.0 * chunk_coords @ coords_gpu.T
-        dists = cp.sqrt(cp.maximum(dists_sq, 0.0))
-
-        # Vectorized bin and cluster co-occurrence counting
-        bin_indices = cp.searchsorted(bins_gpu, dists, side="right") - 1
-        valid_mask = (bin_indices >= 0) & (bin_indices < n_bins)
-
-        # Build cluster membership indicator for this chunk
-        chunk_onehot = chunk_clusters[:, None] == cluster_range_gpu[None, :]
-
-        for b in range(n_bins):
-            mask = (bin_indices == b) & valid_mask
-            counts[b] += cp.sum(mask)
-
-            mask_float = mask.astype(cp.float32)
-            occurrence[:, :, b] += (
-                chunk_onehot.astype(cp.float32).T @ mask_float @ all_onehot_gpu
-            )
-
-    # Normalize
-    counts = cp.maximum(counts, 1)
-    occurrence = occurrence / counts[None, None, :]
-
-    return to_cpu(occurrence)
+    counts = xp.cumsum(per_bin, axis=0).transpose(1, 2, 0)
+    return counts.get() if xp is not np else counts
 
 
-def _co_occurrence_cpu(
-    coords: NDArray,
-    cluster_idx: NDArray,
-    n_clusters: int,
-    bins: NDArray,
-    show_progress: bool,
-) -> NDArray:
-    """CPU implementation of co-occurrence."""
-    from scipy.spatial.distance import cdist
-
-    n_cells = len(cluster_idx)
-    n_bins = len(bins) - 1
-
-    occurrence = np.zeros((n_clusters, n_clusters, n_bins), dtype=np.float32)
-    counts = np.zeros(n_bins, dtype=np.float32)
-
-    # Process in chunks
-    chunk_size = min(2000, n_cells)
-
-    # Pre-compute loop-invariant arrays
-    cluster_range = np.arange(n_clusters)
-    all_onehot = (cluster_idx[:, None] == cluster_range[None, :]).astype(np.float32)
-
-    iterator = range(0, n_cells, chunk_size)
-    if show_progress:
-        iterator = tqdm(list(iterator), desc="Computing co-occurrence")
-
-    for i in iterator:
-        end_i = min(i + chunk_size, n_cells)
-        dists = cdist(coords[i:end_i], coords)
-
-        # Vectorized bin and cluster co-occurrence counting
-        bin_indices = np.searchsorted(bins, dists, side="right") - 1
-        valid_mask = (bin_indices >= 0) & (bin_indices < n_bins)
-
-        chunk_onehot = (cluster_idx[i:end_i, None] == cluster_range[None, :]).astype(
-            np.float32
-        )
-
-        for b in range(n_bins):
-            mask = (bin_indices == b) & valid_mask
-            counts[b] += np.sum(mask)
-
-            mask_float = mask.astype(np.float32)
-            occurrence[:, :, b] += chunk_onehot.T @ mask_float @ all_onehot
-
-    # Normalize
-    counts = np.maximum(counts, 1)
-    occurrence = occurrence / counts[None, None, :]
-
-    return occurrence
+def _co_occurrence_ratio(counts: NDArray) -> NDArray:
+    """squidpy's ``P(a | b) / P(a)`` from pair counts (k, k, n_thresholds)."""
+    row_sums = counts.sum(axis=0)  # (k, n_thr): pairs with second label b
+    totals = row_sums.sum(axis=0)  # (n_thr,)
+    probs = np.divide(row_sums, totals, out=np.zeros_like(row_sums), where=totals > 0)
+    cond = np.divide(
+        counts,
+        row_sums[:, None, :],
+        out=np.zeros_like(counts),
+        where=row_sums[:, None, :] > 0,
+    )  # cond[c, i, r] = counts[c, i, r] / row_sums[c, r]
+    occ = np.divide(
+        cond.transpose(1, 0, 2),
+        probs[:, None, :],
+        out=np.zeros_like(counts),
+        where=(probs[:, None, :] > 0) & (row_sums[None, :, :] > 0),
+    )
+    return occ
 
 
 def interaction_matrix(
