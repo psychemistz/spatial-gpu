@@ -179,8 +179,8 @@ def _compute_ripley_gpu(
 
     from spatialgpu.core.array_utils import to_cpu, to_gpu
 
-    if seed is not None:
-        cp.random.seed(seed)
+    # Local generator: a seed must not reset CuPy's process-wide stream
+    rng = cp.random.RandomState(seed) if seed is not None else cp.random
 
     n_points = coords.shape[0]
     coords_gpu = to_gpu(coords.astype(np.float32))
@@ -214,7 +214,7 @@ def _compute_ripley_gpu(
 
     for _ in iterator:
         # Generate random points in bounding box
-        rand_coords = cp.random.uniform(
+        rand_coords = rng.uniform(
             to_gpu(mins), to_gpu(maxs), size=(n_points, coords.shape[1])
         )
 
@@ -258,8 +258,8 @@ def _compute_ripley_cpu(
     """CPU implementation of Ripley statistics."""
     from scipy.spatial.distance import pdist, squareform
 
-    if seed is not None:
-        np.random.seed(seed)
+    # Local generator: a seed must not reset NumPy's process-wide stream
+    rng = np.random.RandomState(seed) if seed is not None else np.random
 
     n_points = coords.shape[0]
 
@@ -287,7 +287,7 @@ def _compute_ripley_cpu(
 
     for _ in iterator:
         # Generate random points
-        rand_coords = np.random.uniform(mins, maxs, size=(n_points, coords.shape[1]))
+        rand_coords = rng.uniform(mins, maxs, size=(n_points, coords.shape[1]))
         rand_dists = squareform(pdist(rand_coords))
 
         K_sim = np.zeros(len(radii), dtype=np.float32)

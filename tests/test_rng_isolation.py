@@ -1,0 +1,51 @@
+"""M13: seeded functions use a local RNG, leaving NumPy's global stream alone.
+
+Seeded outputs must stay bit-identical to values recorded from the code
+before the change (tests/data/rng_golden.npz, see its base_commit).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("scanpy")
+
+import sys  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).parent))
+from _rng_golden import compute, malignant_states  # noqa: E402
+
+GOLDEN = np.load(Path(__file__).parent / "data" / "rng_golden.npz")
+
+
+def _global_state_untouched(fn):
+    np.random.seed(12345)
+    expected_next = np.random.random(3)
+    np.random.seed(12345)
+    fn()
+    return np.array_equal(np.random.random(3), expected_next)
+
+
+def test_seeded_functions_leave_global_rng_alone():
+    assert _global_state_untouched(compute)
+
+
+@pytest.mark.slow
+def test_malignant_clustering_leaves_global_rng_alone():
+    assert _global_state_untouched(malignant_states)
+
+
+def test_seeded_outputs_unchanged():
+    got = compute()
+    np.testing.assert_array_equal(got["nhood_z"], GOLDEN["nhood_z"])
+    np.testing.assert_array_equal(got["ripley_sim_mean"], GOLDEN["ripley_sim_mean"])
+    np.testing.assert_array_equal(got["subsample_idx"], GOLDEN["subsample_idx"])
+    np.testing.assert_array_equal(got["downsample_ids"], GOLDEN["downsample_ids"])
+
+
+@pytest.mark.slow
+def test_malignant_states_unchanged():
+    np.testing.assert_array_equal(malignant_states(), GOLDEN["malignant_states"])

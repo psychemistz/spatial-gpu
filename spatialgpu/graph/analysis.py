@@ -116,8 +116,8 @@ def _nhood_enrichment_gpu(
     get_backend()
     import cupy as cp
 
-    if seed is not None:
-        cp.random.seed(seed)
+    # Local generator: a seed must not reset CuPy's process-wide stream
+    rng = cp.random.RandomState(seed) if seed is not None else cp.random
 
     # Transfer to GPU
     cluster_idx_gpu = to_gpu(cluster_idx.astype(np.int32))
@@ -141,7 +141,7 @@ def _nhood_enrichment_gpu(
 
     for i in iterator:
         # Permute cluster labels
-        perm_idx = cp.random.permutation(cluster_idx_gpu)
+        perm_idx = rng.permutation(cluster_idx_gpu)
         perm_count = _compute_interaction_count_gpu(
             adj_indices, adj_indptr, perm_idx, n_clusters
         )
@@ -207,8 +207,8 @@ def _nhood_enrichment_cpu(
     show_progress: bool,
 ) -> tuple[NDArray, NDArray]:
     """CPU implementation of neighborhood enrichment."""
-    if seed is not None:
-        np.random.seed(seed)
+    # Local generator: a seed must not reset NumPy's process-wide stream
+    rng = np.random.RandomState(seed) if seed is not None else np.random
 
     # Compute observed counts
     count = _compute_interaction_count_cpu(adj, cluster_idx, n_clusters)
@@ -221,7 +221,7 @@ def _nhood_enrichment_cpu(
         iterator = tqdm(iterator, desc="Permutation test")
 
     for i in iterator:
-        perm_idx = np.random.permutation(cluster_idx)
+        perm_idx = rng.permutation(cluster_idx)
         perm_counts[i] = _compute_interaction_count_cpu(adj, perm_idx, n_clusters)
 
     # Compute z-scores

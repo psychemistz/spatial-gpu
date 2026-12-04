@@ -806,7 +806,6 @@ def _cluster_malignant_spots(
     """
     import scanpy as sc
 
-    np.random.seed(123)
     logger.info("Clustering malignant spots.")
 
     # Create temporary AnnData for scanpy processing (spots x genes)
@@ -1344,7 +1343,9 @@ def _downsample_cells(
     -------
     tuple of downsampled (sc_counts, sc_annotation).
     """
-    np.random.seed(123)
+    # Local generator (same draws as the old np.random.seed(123)) so the
+    # caller's global NumPy stream is not reset
+    rng = np.random.RandomState(123)
 
     cell_ids = sc_annotation["cellID"].astype(str).values
     cell_types = sc_annotation[COL_CELLTYPE].astype(str).values
@@ -1361,7 +1362,7 @@ def _downsample_cells(
         n = len(ids)
         if n > n_cell_each_lineage:
             n = n_cell_each_lineage
-        sampled = list(np.random.choice(ids, size=n, replace=False))
+        sampled = list(rng.choice(ids, size=n, replace=False))
         keep_ids.extend(sampled)
 
     # Subset

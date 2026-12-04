@@ -262,11 +262,11 @@ def subsample_graph(
     indices
         Indices of sampled nodes.
     """
-    if seed is not None:
-        np.random.seed(seed)
+    # Local generator: a seed must not reset NumPy's process-wide stream
+    rng = np.random.RandomState(seed) if seed is not None else np.random
 
     n_nodes = adj.shape[0]
-    indices = np.random.choice(n_nodes, size=min(n_samples, n_nodes), replace=False)
+    indices = rng.choice(n_nodes, size=min(n_samples, n_nodes), replace=False)
     indices = np.sort(indices)
 
     subgraph = adj[indices][:, indices]
