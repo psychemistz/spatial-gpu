@@ -443,6 +443,30 @@ class TestCellTypePairAlignment:
         plt.close(fig)
 
 
+class TestDistanceToInterfacePlot:
+    """M5: the plotted permutation P is the stored distance_to_interface P."""
+
+    def test_plot_p_matches_stored(self, mock_adata_with_cci):
+        import re
+
+        from spatialgpu.deconvolution.interaction import distance_to_interface
+        from spatialgpu.deconvolution.visualization import (
+            visualize_distance_to_interface,
+        )
+
+        adata = mock_adata_with_cci
+        pair = ("CAF", "Macrophage M2")
+        distance_to_interface(adata, pair, n_permutation=200)
+        stored = adata.uns["spacet"]["CCI"]["distance_to_interface"][
+            "CAF_Macrophage M2"
+        ]
+        fig = visualize_distance_to_interface(adata, pair, n_permutation=200)
+        title = fig.axes[0].get_title()
+        shown = float(re.search(r"P = ([0-9.eE+-]+)", title).group(1))
+        assert shown == float(f"{stored['pvalue']:.3g}")
+        plt.close(fig)
+
+
 class TestVisualizeCellTypePair:
     def test_basic(self, mock_adata_with_cci):
         fig = visualize_cell_type_pair(
