@@ -316,6 +316,49 @@ class TestCoxPH:
             secact_coxph_regression(activity, survival)
 
 
+class TestCoxPHFailures:
+    """Only non-estimable proteins become NaN; input errors raise."""
+
+    @staticmethod
+    def _data(n=50, seed=0):
+        rng = np.random.default_rng(seed)
+        samples = [f"S{i}" for i in range(n)]
+        activity = pd.DataFrame(
+            rng.standard_normal((3, n)), index=["P0", "P1", "P2"], columns=samples
+        )
+        survival = pd.DataFrame(
+            {"Time": rng.uniform(1, 100, n), "Event": rng.choice([0, 1], n)},
+            index=samples,
+        )
+        return activity, survival
+
+    def test_missing_event_column_raises(self):
+        pytest.importorskip("lifelines")
+        activity, survival = self._data()
+        with pytest.raises(ValueError, match="Event"):
+            secact_coxph_regression(activity, survival.drop(columns="Event"))
+
+    def test_constant_protein_is_nan_with_warning(self):
+        pytest.importorskip("lifelines")
+        activity, survival = self._data()
+        activity.loc["P1"] = 1.0
+        with pytest.warns(UserWarning, match="P1"):
+            result = secact_coxph_regression(activity, survival)
+        assert np.isnan(result.loc["P1", "risk_score_z"])
+        assert np.isfinite(result.loc[["P0", "P2"], "risk_score_z"]).all()
+
+    def test_missing_activity_values_are_dropped_like_r(self):
+        pytest.importorskip("lifelines")
+        from lifelines import CoxPHFitter
+
+        activity, survival = self._data()
+        activity.loc["P0", "S3"] = np.nan
+        result = secact_coxph_regression(activity, survival)
+        comb = survival.assign(Act=activity.loc["P0"]).dropna()
+        expected = CoxPHFitter().fit(comb, "Time", "Event").summary.loc["Act", "z"]
+        assert result.loc["P0", "risk_score_z"] == pytest.approx(expected)
+
+
 class TestSurvivalData:
     def test_basic(self):
         pytest.importorskip("lifelines")

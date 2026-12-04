@@ -1248,8 +1248,19 @@ def secact_coxph_regression(
     Returns
     -------
     DataFrame with columns 'risk_score_z' and 'p_value', indexed by protein.
+    Samples with a missing activity are dropped per protein (R's na.omit);
+    proteins whose fit does not converge (e.g. constant activity) get NaN
+    and are named in a warning. Other errors are raised.
     """
     from lifelines import CoxPHFitter
+    from lifelines.exceptions import ConvergenceError
+
+    missing_cols = {"Time", "Event"} - set(survival_data.columns)
+    if missing_cols:
+        raise ValueError(
+            f"survival_data is missing column(s) {sorted(missing_cols)}; "
+            "it needs 'Time' and 'Event'."
+        )
 
     # Transpose: R does t(mat) → samples × proteins
     mat = activity_matrix.T
@@ -1265,9 +1276,11 @@ def secact_coxph_regression(
     Y = mat.loc[common]
 
     results = []
+    not_fitted = []
     for protein in Y.columns:
         comb = X[["Time", "Event"]].copy()
         comb["Act"] = Y[protein].values
+        comb = comb.dropna(subset=["Act"])
 
         try:
             cph = CoxPHFitter()
@@ -1275,10 +1288,19 @@ def secact_coxph_regression(
             z = cph.summary.loc["Act", "z"]
             p = cph.summary.loc["Act", "p"]
             results.append({"protein": protein, "risk_score_z": z, "p_value": p})
-        except Exception:
+        except (ConvergenceError, np.linalg.LinAlgError):
+            not_fitted.append(protein)
             results.append(
                 {"protein": protein, "risk_score_z": np.nan, "p_value": np.nan}
             )
+
+    if not_fitted:
+        warnings.warn(
+            f"Cox fit did not converge for {len(not_fitted)} protein(s), set to "
+            f"NaN: {not_fitted[:10]}{' ...' if len(not_fitted) > 10 else ''}",
+            UserWarning,
+            stacklevel=2,
+        )
 
     return pd.DataFrame(results).set_index("protein")
 
