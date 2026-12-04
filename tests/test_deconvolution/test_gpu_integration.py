@@ -7,18 +7,7 @@ output against CPU backend to verify numerical equivalence.
 import numpy as np
 import pytest
 
-
-def gpu_available():
-    try:
-        import cupy as cp
-
-        cp.cuda.runtime.getDeviceCount()
-        return True
-    except Exception:
-        return False
-
-
-skipno_gpu = pytest.mark.skipif(not gpu_available(), reason="No GPU available")
+from tests._gpu import gpu_available, skipno_gpu  # noqa: F401
 
 
 @skipno_gpu

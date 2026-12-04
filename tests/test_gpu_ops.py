@@ -1,24 +1,12 @@
 """CPU-vs-GPU equivalence tests for spatialgpu.core.gpu_ops primitives."""
 
 import numpy as np
-import pytest
 from scipy.optimize import nnls as scipy_nnls
 from scipy.spatial.distance import cdist as scipy_cdist
 from scipy.stats import rankdata
 from scipy.stats import spearmanr as scipy_spearmanr
 
-
-def gpu_available():
-    """Return True if a CUDA-capable GPU is accessible via CuPy."""
-    try:
-        import cupy as cp
-
-        return cp.cuda.runtime.getDeviceCount() > 0
-    except Exception:
-        return False
-
-
-skipno_gpu = pytest.mark.skipif(not gpu_available(), reason="No GPU available")
+from tests._gpu import gpu_available, skipno_gpu  # noqa: F401
 
 
 class TestGPURankdata:

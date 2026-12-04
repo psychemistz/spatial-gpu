@@ -4,6 +4,8 @@ import numpy as np
 import pytest
 from scipy import sparse
 
+from tests._gpu import gpu_available as _gpu_available  # noqa: F401
+
 # Skip if dependencies not available
 pytest.importorskip("anndata")
 pytest.importorskip("scanpy")
@@ -243,16 +245,6 @@ class TestInteractionMatrix:
         )
 
         assert interaction.shape == (4, 4)
-
-
-def _gpu_available():
-    try:
-        import cupy as cp
-
-        cp.cuda.runtime.getDeviceCount()
-        return True
-    except Exception:
-        return False
 
 
 @pytest.mark.parametrize(
