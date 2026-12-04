@@ -28,6 +28,7 @@ from spatialgpu.deconvolution._keys import (
     KEY_INTERACTION,
     KEY_INTERFACE,
     KEY_LR_NETWORK_SCORE,
+    KEY_LR_NETWORK_SCORE_COLS,
     KEY_LR_NETWORK_SCORE_IDX,
     KEY_PATTERN,
     KEY_PROPMAT,
@@ -497,8 +498,10 @@ def visualize_cell_type_pair(
     cd1 = test_res.loc[pair_key, "groupCompare_cohen.d"]
     pv2 = test_res.loc[pair_key, "groupCompare_pv"]
 
-    # Group assignments
+    # Group assignments, in propMat column order (matches the fractions).
+    # Panel 1 needs them in obs order to pair with coordinates.
     groups = group_mat.loc[pair_key, prop_mat.columns].values
+    groups_obs = group_mat.loc[pair_key].reindex(adata.obs_names).values
 
     fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=figsize)
 
@@ -510,7 +513,7 @@ def visualize_cell_type_pair(
         "Other": "grey",
     }
     for group_name, color in group_colors.items():
-        mask = groups == group_name
+        mask = groups_obs == group_name
         if mask.any():
             ax1.scatter(
                 coords[mask, 0],
@@ -565,7 +568,14 @@ def visualize_cell_type_pair(
     # --- Panel 3: Boxplot (Both vs Single) ---
     lr_score = cci.get(KEY_LR_NETWORK_SCORE)
     if lr_score is not None:
-        lr_vals = lr_score[1, :].astype(float).copy()
+        # Scores are stored in the order of the spots they were computed on;
+        # align them to the propMat columns that `groups` follows.
+        lr_spots = cci.get(KEY_LR_NETWORK_SCORE_COLS, list(adata.obs_names))
+        lr_vals = (
+            pd.Series(lr_score[1, :].astype(float), index=lr_spots)
+            .reindex(prop_mat.columns)
+            .to_numpy()
+        )
         lr_vals = np.clip(lr_vals, None, 2.0)
 
         both_mask = groups == "Both"
@@ -828,7 +838,7 @@ def _prepare_data(
             (adata, spatial_features, spacet),
         ),
         "LRNetworkScore": (_prepare_lr_network_score, (spatial_features, spacet)),
-        "Interface": (_prepare_interface, (spatial_features, spacet)),
+        "Interface": (_prepare_interface, (adata, spatial_features, spacet)),
         "GeneSetScore": (_prepare_gene_set_score, (spatial_features, spacet)),
         "SecretedProteinActivity": (
             _prepare_secreted_protein_activity,
@@ -1035,6 +1045,7 @@ def _prepare_lr_network_score(
 
 
 def _prepare_interface(
+    adata: ad.AnnData,
     spatial_features: list[str] | None,
     spacet: dict,
 ) -> tuple[dict[str, np.ndarray], str, bool]:
@@ -1046,6 +1057,7 @@ def _prepare_interface(
     if spatial_features is None:
         spatial_features = list(interface_df.index)
 
+    interface_df = _align_to_spots(interface_df, adata)
     mat = {}
     for feat in spatial_features:
         if feat in interface_df.index:
