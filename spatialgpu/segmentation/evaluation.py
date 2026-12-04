@@ -26,7 +26,8 @@ class SegmentationMetrics:
     Attributes
     ----------
     iou : float
-        Mean Intersection over Union (Jaccard index).
+        Foreground Intersection over Union: all predicted cell pixels vs all
+        ground-truth cell pixels (not a per-cell mean; see mean_matched_iou).
     precision : float
         Detection precision (correctly detected / total detected).
     recall : float
