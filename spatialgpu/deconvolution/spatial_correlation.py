@@ -518,9 +518,15 @@ def _store_result(adata: ad.AnnData, mode: str, result_df: pd.DataFrame) -> None
     adata.uns[UNS_SPACET][KEY_SPATIAL_CORR][mode] = result_df
 
 
-def _rbf_triplets_gpu(coords, n_spots, radius, sigma):
-    """GPU radius search for cal_weights: COO (rows, cols, RBF weights)."""
-    import cupy as cp
+def _rbf_triplets_gpu(coords, n_spots, radius, sigma, xp=None):
+    """GPU radius search for cal_weights: COO (rows, cols, RBF weights).
+
+    ``xp`` is the array module (CuPy by default; NumPy runs the same code on
+    CPU, which the tests use).
+    """
+    if xp is None:
+        import cupy as xp
+    cp = xp
 
     from spatialgpu.core.gpu_ops import gpu_cdist
 
@@ -532,18 +538,22 @@ def _rbf_triplets_gpu(coords, n_spots, radius, sigma):
         end_i = min(i + chunk_size, n_spots)
         dists = gpu_cdist(coords_gpu[i:end_i], coords_gpu)
 
-        # Exclude self-pairs by index: gpu_cdist only zeroes self-distances
-        # for the first chunk, so later chunks leave tiny positive residuals.
-        self_cols = cp.arange(i, end_i)
-        dists[cp.arange(end_i - i), self_cols] = 0.0
-        mask = (dists <= radius) & (dists > 0)
-        local_rows, local_cols = cp.where(mask)
-        d_vals = dists[mask]
+        # The fast ||a||^2+||b||^2-2ab distances only select candidates, with
+        # slack: on Visium's exact grid many pairs sit exactly at d == radius
+        # and rounding would decide them at random. The kept set and weights
+        # come from exact coordinate differences, as in the CPU path.
+        candidates = dists <= radius * (1 + 1e-6) + 1e-9
+        local_rows, local_cols = cp.where(candidates)
+        diff = coords_gpu[local_rows + i] - coords_gpu[local_cols]
+        d_exact = cp.sqrt((diff * diff).sum(axis=1))
+        keep = (d_exact > 0) & (d_exact <= radius) & (local_rows + i != local_cols)
+        local_rows, local_cols = local_rows[keep], local_cols[keep]
+        d_vals = d_exact[keep]
         w_vals = cp.exp(-(d_vals**2) / (2 * sigma**2))
 
-        rows_list.append(cp.asnumpy(local_rows) + i)
-        cols_list.append(cp.asnumpy(local_cols))
-        vals_list.append(cp.asnumpy(w_vals))
+        rows_list.append(_to_host(local_rows) + i)
+        cols_list.append(_to_host(local_cols))
+        vals_list.append(_to_host(w_vals))
 
     if rows_list:
         all_rows = np.concatenate(rows_list)
@@ -555,6 +565,10 @@ def _rbf_triplets_gpu(coords, n_spots, radius, sigma):
         all_vals = np.array([], dtype=np.float64)
 
     return all_rows, all_cols, all_vals
+
+
+def _to_host(a):
+    return a.get() if hasattr(a, "get") else np.asarray(a)
 
 
 def _vst_normalize(adata: ad.AnnData) -> np.ndarray:

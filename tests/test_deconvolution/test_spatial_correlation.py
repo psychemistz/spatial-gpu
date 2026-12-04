@@ -155,3 +155,40 @@ class TestSpatialCorrelation:
     def test_invalid_mode_raises(self, adata_spatial):
         with pytest.raises(ValueError, match="Invalid mode"):
             spatial_correlation(adata_spatial, mode="invalid")
+
+
+class TestRbfTripletsOnVisiumGrid:
+    """H3: on Visium's exact hex grid ~36% of neighbour pairs sit at d == radius."""
+
+    @staticmethod
+    def _visium_adata(n_rows=30, n_cols=60):
+        import anndata as ad
+
+        rows, cols = np.meshgrid(np.arange(n_rows), np.arange(n_cols), indexing="ij")
+        keep = (rows % 2) == (cols % 2)
+        rows, cols = rows[keep], cols[keep]
+        # Coordinates exactly as io.create_spacet_object_10x builds them
+        obs = pd.DataFrame(
+            {
+                "coordinate_x_um": cols * 0.5 * 100.0,
+                "coordinate_y_um": rows * 0.5 * np.sqrt(3) * 100.0,
+            },
+            index=[f"{r}x{c}" for r, c in zip(rows, cols)],
+        )
+        return ad.AnnData(X=np.zeros((len(obs), 1)), obs=obs)
+
+    def test_candidate_path_matches_cpu_exactly(self):
+        from scipy import sparse
+
+        from spatialgpu.deconvolution.spatial_correlation import (
+            _rbf_triplets_gpu,
+            cal_weights,
+        )
+
+        adata = self._visium_adata()
+        W_cpu = cal_weights(adata, radius=200, sigma=100).tocsr()
+        coords = adata.obs[["coordinate_x_um", "coordinate_y_um"]].to_numpy()
+        r, c, v = _rbf_triplets_gpu(coords, len(coords), 200, 100, xp=np)
+        W = sparse.csr_matrix((v, (r, c)), shape=W_cpu.shape)
+        assert W.nnz == W_cpu.nnz
+        assert abs(W - W_cpu).max() < 1e-12
