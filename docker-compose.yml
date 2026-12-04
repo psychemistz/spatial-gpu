@@ -6,6 +6,7 @@
 #   docker compose up -d spatial-gpu-gpu          # Start GPU container
 #   docker compose up spatial-gpu-jupyter         # Start Jupyter (CPU)
 #   docker compose up spatial-gpu-jupyter-gpu     # Start Jupyter (GPU)
+#   (Jupyter listens on 127.0.0.1 only; open the tokenized URL from the log)
 #   docker compose exec spatial-gpu bash          # Enter running container
 #   docker compose down                           # Stop all containers
 # =============================================================================
@@ -88,8 +89,8 @@ services:
       - spatial-gpu-cache:/root/.cache
     working_dir: /workspace
     ports:
-      - "8888:8888"
-    command: jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --NotebookApp.token=''
+      - "127.0.0.1:8888:8888"  # this host only; use an SSH tunnel remotely
+    command: jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root
 
   # ===========================================================================
   # Jupyter Lab (GPU)
@@ -102,8 +103,8 @@ services:
       - spatial-gpu-cache:/root/.cache
     working_dir: /workspace
     ports:
-      - "8889:8888"
-    command: jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --NotebookApp.token=''
+      - "127.0.0.1:8889:8888"  # this host only; use an SSH tunnel remotely
+    command: jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root
     deploy:
       resources:
         reservations:
@@ -123,8 +124,8 @@ services:
       - spatial-gpu-cache:/root/.cache
     working_dir: /workspace
     ports:
-      - "8890:8888"
-    command: jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --NotebookApp.token=''
+      - "127.0.0.1:8890:8888"  # this host only; use an SSH tunnel remotely
+    command: jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root
 
 volumes:
   spatial-gpu-cache:

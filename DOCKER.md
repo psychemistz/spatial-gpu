@@ -12,7 +12,7 @@ docker run -it --rm -v $(pwd):/workspace psychemistz/spatial-gpu:latest
 docker run -it --rm --gpus all -v $(pwd):/workspace psychemistz/spatial-gpu:gpu
 
 # Jupyter Lab
-docker run -it --rm -p 8888:8888 -v $(pwd):/workspace psychemistz/spatial-gpu:latest \
+docker run -it --rm -p 127.0.0.1:8888:8888 -v $(pwd):/workspace psychemistz/spatial-gpu:latest \
     jupyter lab --ip=0.0.0.0 --no-browser --allow-root
 ```
 
@@ -35,6 +35,9 @@ docker compose up -d spatial-gpu
 docker compose up -d spatial-gpu-gpu
 
 # Jupyter Lab (CPU: port 8888, GPU: port 8889, R: port 8890)
+# Ports are published on 127.0.0.1 only and Jupyter requires its token:
+# open the http://127.0.0.1:8888/lab?token=... URL printed in the log.
+# From another machine: ssh -L 8888:localhost:8888 <docker-host>
 docker compose up spatial-gpu-jupyter
 docker compose up spatial-gpu-jupyter-gpu
 
