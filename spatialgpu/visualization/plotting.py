@@ -224,14 +224,8 @@ def spatial_heatmap(
     n_rows = (n_genes + n_cols - 1) // n_cols
 
     figsize = (figsize_per_gene[0] * n_cols, figsize_per_gene[1] * n_rows)
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=figsize)
-
-    if n_genes == 1:
-        axes = np.array([[axes]])
-    elif n_rows == 1:
-        axes = axes.reshape(1, -1)
-    elif n_cols == 1:
-        axes = axes.reshape(-1, 1)
+    # squeeze=False: always a 2-D (n_rows, n_cols) axes grid
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=figsize, squeeze=False)
 
     for idx, gene in enumerate(genes):
         row = idx // n_cols
