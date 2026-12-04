@@ -1334,8 +1334,10 @@ def secact_survival_data(
     mat = activity_matrix.T
     common = mat.index.intersection(survival_data.index)
 
-    values = mat.loc[common, protein]
-    surv = survival_data.loc[common, ["Time", "Event"]].copy()
+    # Samples without an activity value belong to neither group (NaN >= t is
+    # False, so they would otherwise fall into "low")
+    values = mat.loc[common, protein].dropna()
+    surv = survival_data.loc[values.index, ["Time", "Event"]].copy()
 
     if cutoff == "median":
         threshold = values.median()

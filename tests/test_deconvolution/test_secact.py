@@ -383,6 +383,25 @@ class TestSurvivalData:
         assert len(result["high"]) + len(result["low"]) == 50
 
 
+class TestSurvivalDataMissing:
+    """M4: samples with NaN activity are in neither group (like coxph's dropna)."""
+
+    @pytest.mark.parametrize("cutoff", ["median", "tertile"])
+    def test_nan_sample_excluded(self, cutoff):
+        pytest.importorskip("lifelines")
+        rng = np.random.default_rng(1)
+        samples = [f"S{i}" for i in range(30)]
+        activity = pd.DataFrame(rng.normal(size=(1, 30)), index=["P1"], columns=samples)
+        activity.loc["P1", "S0"] = np.nan
+        survival = pd.DataFrame(
+            {"Time": rng.uniform(1, 100, 30), "Event": rng.choice([0, 1], 30)},
+            index=samples,
+        )
+        res = secact_survival_data(activity, survival, protein="P1", cutoff=cutoff)
+        assert "S0" not in res["high"].index
+        assert "S0" not in res["low"].index
+
+
 class TestSecActVisualization:
     def test_heatmap(self, mock_ccc_adata):
         fig = visualize_secact_heatmap(mock_ccc_adata)
