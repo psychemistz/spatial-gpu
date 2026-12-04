@@ -345,3 +345,42 @@ class TestExactQP:
 
 def _qp_pass1(A, b, lo, hi):
     return _enumerate_qp(A.T @ A, -A.T @ b, lo, hi)
+
+
+@pytest.fixture(scope="module")
+def small_visium_adata(tmp_path_factory):
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from _synthetic_visium import make_counts, make_truth, write_visium_dir
+
+    import spatialgpu.deconvolution as spacet
+
+    truth = make_truth(n_rows=10, n_cols=10, seed=1)
+    d = write_visium_dir(make_counts(truth, seed=1), tmp_path_factory.mktemp("v"))
+    return spacet.quality_control(spacet.create_spacet_object_10x(str(d)))
+
+
+class TestStoredReference:
+    """H1: uns['spacet']['deconvolution']['Ref'] is the reference actually used."""
+
+    def test_lihc_ref_includes_normal_liver_and_is_a_copy(self, small_visium_adata):
+        import spatialgpu.deconvolution as spacet
+        from spatialgpu.deconvolution.reference import load_comb_ref
+
+        adata = spacet.deconvolution(small_visium_adata.copy(), cancer_type="LIHC")
+        ref = adata.uns["spacet"]["deconvolution"]["Ref"]
+        prop = adata.uns["spacet"]["deconvolution"]["propMat"]
+        assert "Hepatocyte" in prop.index
+        assert "Hepatocyte" in ref["refProfiles"].columns
+        assert ref is not load_comb_ref()
+
+    def test_editing_stored_ref_does_not_touch_cache(self, small_visium_adata):
+        import spatialgpu.deconvolution as spacet
+        from spatialgpu.deconvolution.reference import load_comb_ref
+
+        before = sorted(load_comb_ref()["lineageTree"])
+        adata = spacet.deconvolution(small_visium_adata.copy(), cancer_type="BRCA")
+        adata.uns["spacet"]["deconvolution"]["Ref"]["lineageTree"]["Injected"] = ["X"]
+        assert sorted(load_comb_ref()["lineageTree"]) == before

@@ -9,6 +9,7 @@ Reference: Ru et al., Nature Communications 14, 568 (2023)
 
 from __future__ import annotations
 
+import copy
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -96,7 +97,7 @@ def deconvolution(
         adata.obsm['spacet_propMat'] : cell fraction matrix (spots x cell_types)
         adata.uns['spacet'] : dict with malRes, Ref, etc.
     """
-    prop_mat, mal_res = _deconvolution_python(
+    prop_mat, mal_res, ref = _deconvolution_python(
         adata, cancer_type, signature_type, adjacent_normal, n_jobs, solver=solver
     )
 
@@ -110,12 +111,11 @@ def deconvolution(
         KEY_PROPMAT_COLS: list(prop_mat.index),
     }
 
-    # Always store combined reference for downstream CCI analysis
-    try:
-        comb_ref = load_comb_ref()
-        adata.uns[UNS_SPACET][KEY_DECONV][KEY_REF] = comb_ref
-    except Exception:
-        logger.warning("Could not load combined reference for CCI.")
+    # Store the reference actually used (e.g. with the normal-liver profiles
+    # for LIHC/CHOL) for deconvolution_malignant and CCI. Deep copy: the
+    # loaded reference is lru_cached, so storing it would let in-place edits
+    # of adata.uns change every later run in the process.
+    adata.uns[UNS_SPACET][KEY_DECONV][KEY_REF] = copy.deepcopy(ref)
 
     return adata
 
@@ -127,8 +127,8 @@ def _deconvolution_python(
     adjacent_normal: bool = False,
     n_jobs: int = 1,
     solver: str = "auto",
-) -> tuple[pd.DataFrame, dict]:
-    """Python fallback for full deconvolution pipeline."""
+) -> tuple[pd.DataFrame, dict, dict]:
+    """Full deconvolution pipeline; returns (propMat, malRes, reference used)."""
     counts = _get_counts_genes_by_spots(adata)
     gene_names = np.array(adata.var_names)
     spot_names = np.array(adata.obs_names)
@@ -201,7 +201,7 @@ def _deconvolution_python(
             prop_mats.append(prop_sub)
         prop_mat = pd.concat(prop_mats, axis=1)
 
-    return prop_mat, mal_res
+    return prop_mat, mal_res, ref
 
 
 # ---------------------------------------------------------------------------
