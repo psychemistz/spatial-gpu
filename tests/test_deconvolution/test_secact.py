@@ -545,3 +545,58 @@ class TestSpCorrelationFilter:
         pd.testing.assert_series_equal(
             fast["padj"], exact["padj"], rtol=1e-6, atol=1e-12
         )
+
+
+class TestSignalingPatternsRecovered:
+    """M26: a planted two-pattern signal is recovered (test_basic cannot fail)."""
+
+    @staticmethod
+    def _planted_adata(seed=0):
+        import anndata as ad
+        from scipy.sparse import csr_matrix
+
+        rng = np.random.default_rng(seed)
+        # Regular grid like Visium: the neighbour aggregation sums (it is not
+        # row-normalised), so uneven random density would dominate the signal
+        gx, gy = np.meshgrid(np.arange(20) * 50.0, np.arange(20) * 50.0)
+        x, y = gx.ravel(), gy.ravel()
+        n = len(x)
+        f_a, f_b = x / x.max(), y / y.max()  # two smooth spatial fields
+        prot_a, prot_b = ["PA1", "PA2", "PA3"], ["PB1", "PB2", "PB3"]
+        noise_p = [f"PN{i}" for i in range(4)]
+        genes = prot_a + prot_b + noise_p + [f"G{i}" for i in range(40)]
+        lam = np.full((n, len(genes)), 5.0)
+        for j, g in enumerate(genes):
+            if g in prot_a:
+                lam[:, j] = 2 + 40 * f_a
+            elif g in prot_b:
+                lam[:, j] = 2 + 40 * f_b
+        X = rng.poisson(lam).astype(float)
+        spots = [f"s{i}" for i in range(n)]
+        adata = ad.AnnData(
+            X=csr_matrix(X),
+            obs=pd.DataFrame({"coordinate_x_um": x, "coordinate_y_um": y}, index=spots),
+            var=pd.DataFrame(index=genes),
+        )
+        proteins = prot_a + prot_b + noise_p
+        z = np.vstack(
+            [3 * f_a + rng.normal(0, 0.3, n) for _ in prot_a]
+            + [3 * f_b + rng.normal(0, 0.3, n) for _ in prot_b]
+            + [rng.normal(0, 1, n) for _ in noise_p]
+        )
+        zscore = pd.DataFrame(z, index=proteins, columns=spots)
+        adata.uns["spacet"] = {
+            "SecAct_output": {
+                "SecretedProteinActivity": {"zscore": zscore, "pvalue": zscore.abs()}
+            }
+        }
+        return adata, prot_a, prot_b
+
+    def test_planted_patterns(self):
+        adata, prot_a, prot_b = self._planted_adata()
+        secact_signaling_patterns(adata, k=2, seed=0)
+        W = adata.uns["spacet"]["SecAct_output"]["pattern"]["weight_W"]
+        assert set(prot_a + prot_b) <= set(W.index)  # planted proteins kept
+        top = W.idxmax(axis=1)
+        assert top[prot_a].nunique() == 1 and top[prot_b].nunique() == 1
+        assert top[prot_a].iloc[0] != top[prot_b].iloc[0]  # two distinct patterns
