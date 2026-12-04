@@ -386,3 +386,45 @@ class TestTranscriptAssignment:
         density = transcript_density(tx, self._masks())
         assert density[5] == pytest.approx(2 / 9)
         assert density[9] == pytest.approx(1 / 16)
+
+
+class TestSegmentCellsForwardsChannels:
+    """M23: segment_cells(tile_size=...) must pass channels to the model."""
+
+    @staticmethod
+    def _recording_model():
+        from scipy import ndimage
+
+        from spatialgpu.segmentation.core import (
+            BaseSegmentationModel,
+            SegmentationResult,
+        )
+
+        class Recorder(BaseSegmentationModel):
+            name = "recorder"
+            seen = []
+
+            def segment(self, image, diameter=None, **kwargs):
+                Recorder.seen.append(kwargs.get("channels"))
+                labels, _ = ndimage.label(
+                    image[..., 0] > 0 if image.ndim == 3 else image > 0
+                )
+                return SegmentationResult.from_masks(labels, model_name=self.name)
+
+        return Recorder(device="cpu")
+
+    @pytest.mark.parametrize("tile_size", [None, 32])
+    def test_channels_reach_model(self, tile_size):
+        from spatialgpu.segmentation.core import segment_cells
+
+        model = self._recording_model()
+        type(model).seen = []
+        image = np.zeros((64, 64, 2))
+        image[20:30, 20:30, 0] = 1.0
+        kw = (
+            {}
+            if tile_size is None
+            else {"tile_size": tile_size, "overlap": 8, "show_progress": False}
+        )
+        segment_cells(image, model=model, channels=[1, 2], **kw)
+        assert type(model).seen and all(c == [1, 2] for c in type(model).seen)

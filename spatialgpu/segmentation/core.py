@@ -455,7 +455,7 @@ def segment_cells(
 
     if tile_size is not None:
         return segmenter.segment_tiled(
-            image, tile_size=tile_size, diameter=diameter, **kwargs
+            image, tile_size=tile_size, diameter=diameter, channels=channels, **kwargs
         )
 
     return segmenter.segment(image, diameter=diameter, channels=channels, **kwargs)
