@@ -13,6 +13,7 @@ from spatialgpu.deconvolution._keys import UNS_TRANSCRIPTS_FILE
 
 if TYPE_CHECKING:
     import anndata as ad
+    import numpy as np
 
 
 def read_visium(
@@ -337,6 +338,16 @@ def read_merscope(
     return adata
 
 
+def _pop_coords(
+    counts_df: pd.DataFrame, x_col: str, y_col: str
+) -> tuple[pd.DataFrame, np.ndarray | None]:
+    """Split x/y columns out of a count table (coordinates are not genes)."""
+    if x_col in counts_df.columns and y_col in counts_df.columns:
+        coords = counts_df[[x_col, y_col]].to_numpy(dtype=float)
+        return counts_df.drop(columns=[x_col, y_col]), coords
+    return counts_df, None
+
+
 def read_spatial_csv(
     count_file: str | Path,
     coord_file: str | Path | None = None,
@@ -383,12 +394,19 @@ def read_spatial_csv(
     # Read count data
     counts_df = pd.read_csv(count_file, index_col=0)
 
+    # Without a coordinate file, coordinates live in the count table
+    coords = None
+    if coord_file is None:
+        counts_df, coords = _pop_coords(counts_df, x_col, y_col)
+
     # Create AnnData
     adata = ad.AnnData(
         X=sparse.csr_matrix(counts_df.values),
         obs=pd.DataFrame(index=counts_df.index.astype(str)),
         var=pd.DataFrame(index=counts_df.columns.tolist()),
     )
+    if coords is not None:
+        adata.obsm[spatial_key] = coords
 
     # Read coordinates
     if coord_file is not None:
@@ -441,12 +459,19 @@ def read_spatial_parquet(
     if counts_df.index.name is None:
         counts_df = counts_df.set_index(counts_df.columns[0])
 
+    # Without a coordinate file, coordinates live in the count table
+    coords = None
+    if coord_file is None:
+        counts_df, coords = _pop_coords(counts_df, x_col, y_col)
+
     # Create AnnData
     adata = ad.AnnData(
         X=sparse.csr_matrix(counts_df.values),
         obs=pd.DataFrame(index=counts_df.index.astype(str)),
         var=pd.DataFrame(index=counts_df.columns.tolist()),
     )
+    if coords is not None:
+        adata.obsm[spatial_key] = coords
 
     # Read coordinates
     if coord_file is not None:

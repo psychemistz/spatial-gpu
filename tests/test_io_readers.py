@@ -123,3 +123,34 @@ class TestReadXenium:
         _cells_table().iloc[:3].to_csv(xenium_dir / "cells.csv.gz", index=False)
         with pytest.raises(ValueError, match="ddd-1"):
             read_xenium(xenium_dir, cells_file="cells.csv.gz")
+
+
+def _counts_with_coords():
+    return pd.DataFrame(
+        {"x": [1.0, 2.0, 3.0], "y": [4.0, 5.0, 6.0], "G1": [0, 1, 2], "G2": [3, 0, 1]},
+        index=pd.Index(["c0", "c1", "c2"], name="cell"),
+    )
+
+
+class TestReadSpatialTables:
+    """H9: with coord_file=None, coordinates in the count table go to obsm."""
+
+    def test_csv_coords_in_count_file(self, tmp_path):
+        from spatialgpu.io import read_spatial_csv
+
+        _counts_with_coords().to_csv(tmp_path / "counts.csv")
+        adata = read_spatial_csv(tmp_path / "counts.csv")
+        assert list(adata.var_names) == ["G1", "G2"]
+        np.testing.assert_array_equal(
+            adata.obsm["spatial"], [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]]
+        )
+        np.testing.assert_array_equal(adata.X.toarray(), [[0, 3], [1, 0], [2, 1]])
+
+    def test_parquet_coords_in_count_file(self, tmp_path):
+        pytest.importorskip("pyarrow")
+        from spatialgpu.io import read_spatial_parquet
+
+        _counts_with_coords().to_parquet(tmp_path / "counts.parquet")
+        adata = read_spatial_parquet(tmp_path / "counts.parquet")
+        assert list(adata.var_names) == ["G1", "G2"]
+        np.testing.assert_array_equal(adata.obsm["spatial"][:, 0], [1.0, 2.0, 3.0])
