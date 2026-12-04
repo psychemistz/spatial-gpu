@@ -355,3 +355,65 @@ def test_missing_cluster_labels_raise(synthetic_adata, func):
         getattr(sp.graph, func)(
             synthetic_adata, cluster_key="cluster", copy=True, **kwargs.get(func, {})
         )
+
+
+class TestCoOccurrenceMatchesSquidpy:
+    """co_occurrence is documented as a drop-in for squidpy.gr.co_occurrence."""
+
+    @staticmethod
+    def _adata(n=300, seed=0):
+        import anndata as ad
+        import pandas as pd
+
+        rng = np.random.default_rng(seed)
+        # Integer coordinates: squared distances are exact in squidpy's float32
+        coords = rng.integers(0, 1000, (n, 2)).astype(np.float64)
+        clusters = pd.Categorical(rng.choice(["A", "B", "C"], n))
+        adata = ad.AnnData(X=np.zeros((n, 1)), obs=pd.DataFrame({"cluster": clusters}))
+        adata.obs_names = [f"c{i}" for i in range(n)]
+        adata.obsm["spatial"] = coords
+        return adata
+
+    @pytest.mark.parametrize(
+        "backend",
+        [
+            "cpu",
+            pytest.param(
+                "gpu", marks=pytest.mark.skipif(not _gpu_available(), reason="No GPU")
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("interval", [None, [5.0, 50.0, 120.0, 300.0]])
+    def test_matches_squidpy(self, interval, backend):
+        import squidpy as sq
+
+        import spatialgpu as sp
+
+        adata = self._adata()
+        kw = {} if interval is None else {"interval": interval}
+        ref_occ, ref_int = sq.gr.co_occurrence(adata, "cluster", copy=True, **kw)
+        sp.set_backend(backend)
+        try:
+            occ, intervals = sp.graph.co_occurrence(
+                adata, "cluster", copy=True, show_progress=False, **kw
+            )
+        finally:
+            sp.set_backend("auto")
+        np.testing.assert_allclose(intervals, ref_int, rtol=1e-6)
+        assert occ.shape == ref_occ.shape
+        np.testing.assert_allclose(occ, ref_occ, rtol=1e-5, atol=1e-8)
+
+    def test_stored_for_plotting(self):
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        import spatialgpu as sp
+
+        adata = self._adata()
+        sp.graph.co_occurrence(adata, "cluster", n_splits=8, show_progress=False)
+        data = adata.uns["cluster_co_occurrence"]
+        assert data["occ"].shape == (3, 3, 8) and len(data["interval"]) == 9
+        sp.viz.co_occurrence_plot(adata, cluster_key="cluster")
+        plt.close("all")

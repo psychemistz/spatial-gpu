@@ -407,8 +407,8 @@ def co_occurrence_plot(
         )
 
     data = adata.uns[key]
-    occurrence = data["occurrence"]
-    intervals = data["interval"]
+    occurrence = data["occ"]
+    intervals = data["interval"][1:]  # upper threshold of each column
     categories = data["categories"]
 
     if ax is None:

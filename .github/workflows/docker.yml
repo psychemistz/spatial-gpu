@@ -2,9 +2,10 @@
 # GitHub Actions: Build and Push Docker Images
 #
 # Triggers:
-#   - Push to main branch (Dockerfile or package changes)
+#   - CI succeeded for a push to main (builds the commit CI tested)
 #   - Release published
 #   - Manual dispatch
+#   - Pull request touching the image: build the CPU image without pushing
 #
 # Builds CPU, GPU, and optional R-enabled images
 #
@@ -18,11 +19,15 @@
 name: Docker Build
 
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  pull_request:
     branches: [main]
     paths:
-      - 'spatialgpu/**'
       - 'Dockerfile'
+      - '.github/workflows/docker.yml'
       - 'pyproject.toml'
   release:
     types: [published]
@@ -39,6 +44,8 @@ on:
 
 env:
   DOCKERHUB_REPO: psychemistz/spatial-gpu
+  # Commit to build: the one CI tested for workflow_run, else the event's
+  BUILD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
   # Force Node 24 for v3 docker/* actions whose majors still ship Node 20.
   # Drops the GitHub deprecation warning until docker/setup-buildx-action
   # and docker/login-action publish a v4 with Node 24 baked in.
@@ -50,6 +57,13 @@ jobs:
   # ===========================================================================
   check-secrets:
     runs-on: ubuntu-latest
+    # Publish only after CI passed on a push to main (or on release/manual)
+    if: |
+      github.event_name == 'release' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
     outputs:
       has-secrets: ${{ steps.check.outputs.has-secrets }}
     steps:
@@ -68,6 +82,30 @@ jobs:
           fi
 
   # ===========================================================================
+  # Pull requests: check the CPU image builds (no push, no secrets needed)
+  # ===========================================================================
+  build-check:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build CPU image (not pushed)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          build-args: |
+            USE_GPU=false
+            INSTALL_R=false
+          cache-from: type=gha
+
+  # ===========================================================================
   # CPU Image (Python + secactpy)
   # ===========================================================================
   build-cpu:
@@ -77,6 +115,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BUILD_SHA }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -119,6 +159,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BUILD_SHA }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -163,6 +205,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BUILD_SHA }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -209,6 +253,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BUILD_SHA }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -250,6 +296,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BUILD_SHA }}
 
       - name: Update Docker Hub description
         uses: peter-evans/dockerhub-description@v4
