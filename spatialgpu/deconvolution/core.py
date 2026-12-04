@@ -1293,6 +1293,34 @@ def _qp_box_sum_ipm(Q, c, lo, hi, xp=np, n_iter=80, tol=1e-12):
     return xp.maximum(x, 0.0)
 
 
+def _map_spots(
+    solve_single, n_spots: int, n_jobs: int, prefer: str = "processes"
+) -> list:
+    """Apply ``solve_single`` to every spot, optionally in parallel.
+
+    Spots are split into ``n_jobs`` contiguous blocks, one task per worker:
+    ``solve_single`` closes over the full mixture matrix, which joblib would
+    otherwise pickle for every task batch (n_jobs=4 was slower than 1).
+    ``prefer="threads"`` suits solvers that release the GIL (scipy nnls) and
+    avoids process start-up; pure-Python solvers need processes.
+    Results keep spot order.
+    """
+    if n_jobs == 1:
+        return [solve_single(i) for i in range(n_spots)]
+
+    from joblib import Parallel, delayed
+
+    blocks = [b for b in np.array_split(np.arange(n_spots), n_jobs) if len(b)]
+    per_block = Parallel(n_jobs=n_jobs, prefer=prefer)(
+        delayed(_solve_block)(solve_single, b) for b in blocks
+    )
+    return [r for block in per_block for r in block]
+
+
+def _solve_block(solve_single, idx) -> list:
+    return [solve_single(int(i)) for i in idx]
+
+
 def _solve_nnls(
     A: np.ndarray,
     B: np.ndarray,
@@ -1308,7 +1336,6 @@ def _solve_nnls(
     if backend.is_gpu_active:
         return _solve_nnls_gpu(A, B, n_cell, theta_sum, pp_max_arr)
 
-    from joblib import Parallel, delayed
     from scipy.optimize import nnls
 
     n_spots = B.shape[1]
@@ -1337,12 +1364,8 @@ def _solve_nnls(
 
         return prop2
 
-    if n_jobs == 1:
-        results = [solve_single(i) for i in range(n_spots)]
-    else:
-        results = Parallel(n_jobs=n_jobs)(
-            delayed(solve_single)(i) for i in range(n_spots)
-        )
+    # scipy nnls releases the GIL: threads parallelise it without start-up cost
+    results = _map_spots(solve_single, n_spots, n_jobs, prefer="threads")
 
     return np.column_stack(results)
 
@@ -1408,7 +1431,6 @@ def _solve_constr_optim(
     Matches R's stats::constrOptim(grad=NULL) for Level 2 deconvolution.
     Two-pass: unweighted LS, then weighted by 1/(fitted + 1). Runs on CPU.
     """
-    from joblib import Parallel, delayed
 
     from spatialgpu.deconvolution.constr_optim import constr_optim
 
@@ -1452,12 +1474,7 @@ def _solve_constr_optim(
 
         return np.clip(prop2, 0.0, None)
 
-    if n_jobs == 1:
-        results = [solve_single(i) for i in range(n_spots)]
-    else:
-        results = Parallel(n_jobs=n_jobs)(
-            delayed(solve_single)(i) for i in range(n_spots)
-        )
+    results = _map_spots(solve_single, n_spots, n_jobs)
 
     return np.column_stack(results)
 
@@ -1480,7 +1497,6 @@ def _solve_trust_constr(
 
     import warnings
 
-    from joblib import Parallel, delayed
     from scipy.optimize import Bounds, LinearConstraint, minimize
 
     n_spots = B.shape[1]
@@ -1559,12 +1575,7 @@ def _solve_trust_constr(
             )
         return np.clip(res2.x, 0.0, None)
 
-    if n_jobs == 1:
-        results = [solve_single(i) for i in range(n_spots)]
-    else:
-        results = Parallel(n_jobs=n_jobs)(
-            delayed(solve_single)(i) for i in range(n_spots)
-        )
+    results = _map_spots(solve_single, n_spots, n_jobs)
 
     return np.column_stack(results)
 

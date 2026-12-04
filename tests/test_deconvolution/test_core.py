@@ -384,3 +384,34 @@ class TestStoredReference:
         adata = spacet.deconvolution(small_visium_adata.copy(), cancer_type="BRCA")
         adata.uns["spacet"]["deconvolution"]["Ref"]["lineageTree"]["Injected"] = ["X"]
         assert sorted(load_comb_ref()["lineageTree"]) == before
+
+
+class TestParallelSolversIdentical:
+    """M1: n_jobs > 1 gives exactly the n_jobs=1 result."""
+
+    @staticmethod
+    def _problem(seed=0, n_spots=12, k=4):
+        rng = np.random.default_rng(seed)
+        A = rng.gamma(0.5, 2000, (120, k))
+        B = (
+            A
+            @ (rng.dirichlet(np.ones(k), n_spots).T * 0.7)
+            * rng.lognormal(0, 0.2, (120, n_spots))
+        )
+        ts = np.full(n_spots, 0.7)
+        ts[0] = 0.0  # a degenerate spot
+        return A, B, k, ts, ts - 2e-5, ts
+
+    @pytest.mark.parametrize(
+        "solver", ["_solve_nnls", "_solve_constr_optim", "_solve_trust_constr"]
+    )
+    def test_n_jobs_identical(self, solver):
+        import spatialgpu.deconvolution.core as core
+
+        A, B, k, ts, lo, hi = self._problem()
+        fn = getattr(core, solver)
+        if solver == "_solve_nnls":
+            one, two = fn(A, B, k, ts, hi, 1), fn(A, B, k, ts, hi, 2)
+        else:
+            one, two = fn(A, B, k, ts, lo, hi, 1), fn(A, B, k, ts, lo, hi, 2)
+        np.testing.assert_array_equal(one, two)
