@@ -348,3 +348,41 @@ class TestSyntheticImageGeneration:
         # Should have approximately n_cells
         n_cells = len(np.unique(masks)) - 1  # Exclude 0
         assert 5 <= n_cells <= 10  # Some cells may not fit
+
+
+class TestTranscriptAssignment:
+    """H13: off-image transcripts and non-contiguous cell IDs."""
+
+    @staticmethod
+    def _masks():
+        m = np.zeros((10, 10), dtype=int)
+        m[0:3, 0:3] = 5  # one cell, label 5 (non-contiguous, e.g. after filtering)
+        m[6:10, 6:10] = 9
+        return m
+
+    def test_off_image_and_nan_transcripts_get_background(self):
+        import pandas as pd
+
+        from spatialgpu.segmentation.core import SegmentationResult
+        from spatialgpu.segmentation.transcript import segment_transcripts
+
+        tx = pd.DataFrame(
+            {
+                "x": [1.0, 50.0, -3.0, np.nan, 8.0],
+                "y": [1.0, 1.0, 1.0, 1.0, 8.0],
+            }
+        )
+        seg = SegmentationResult.from_masks(self._masks())
+        out = segment_transcripts(tx, seg)
+        # in cell 5, right of image, left of image, NaN, in cell 9
+        assert list(out["cell_id"]) == [5, 0, 0, 0, 9]
+
+    def test_density_with_non_contiguous_ids(self):
+        import pandas as pd
+
+        from spatialgpu.segmentation.transcript import transcript_density
+
+        tx = pd.DataFrame({"x": [1.0, 2.0, 8.0], "y": [1.0, 1.0, 8.0]})
+        density = transcript_density(tx, self._masks())
+        assert density[5] == pytest.approx(2 / 9)
+        assert density[9] == pytest.approx(1 / 16)

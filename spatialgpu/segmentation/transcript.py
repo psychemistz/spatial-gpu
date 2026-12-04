@@ -64,19 +64,23 @@ def segment_transcripts(
 
     backend = get_backend()
 
-    # Get coordinates and convert to pixel space
-    x = (transcripts[x_col].values / pixel_size).astype(np.int32)
-    y = (transcripts[y_col].values / pixel_size).astype(np.int32)
+    # Pixel indices (floor, so -0.5 is outside, not pixel 0)
+    xf = np.floor(transcripts[x_col].to_numpy(dtype=float) / pixel_size)
+    yf = np.floor(transcripts[y_col].to_numpy(dtype=float) / pixel_size)
 
-    # Clip to image bounds
+    # Transcripts off the image or with NaN coordinates belong to no cell (0);
+    # clipping them would assign them to cells on the image edge.
     h, w = segmentation.masks.shape
-    x = np.clip(x, 0, w - 1)
-    y = np.clip(y, 0, h - 1)
+    inside = np.isfinite(xf) & np.isfinite(yf)
+    inside &= (xf >= 0) & (xf < w) & (yf >= 0) & (yf < h)
+    x = xf[inside].astype(np.int32)
+    y = yf[inside].astype(np.int32)
 
+    cell_ids = np.zeros(len(transcripts), dtype=segmentation.masks.dtype)
     if backend.is_gpu_active:
-        cell_ids = _assign_transcripts_gpu(segmentation.masks, x, y)
+        cell_ids[inside] = _assign_transcripts_gpu(segmentation.masks, x, y)
     else:
-        cell_ids = _assign_transcripts_cpu(segmentation.masks, x, y)
+        cell_ids[inside] = _assign_transcripts_cpu(segmentation.masks, x, y)
 
     # Add cell IDs to transcript dataframe
     result = transcripts.copy()
@@ -288,8 +292,9 @@ def transcript_density(
     # Count per cell
     counts = assigned.groupby("cell_id").size()
 
-    # Compute density
-    density = np.zeros(len(segmentation.cell_ids) + 1)
+    # Compute density, indexed by cell ID (IDs need not be contiguous)
+    max_id = int(segmentation.cell_ids.max()) if len(segmentation.cell_ids) else 0
+    density = np.zeros(max_id + 1)
     for cid in segmentation.cell_ids:
         idx = np.where(segmentation.cell_ids == cid)[0]
         if len(idx) > 0:
