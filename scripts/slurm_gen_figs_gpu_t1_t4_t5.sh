@@ -32,6 +32,7 @@ echo ""
 
 # Install package in editable mode
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"  # use this checkout
+python -c "import spatialgpu; b = spatialgpu.get_backend(); print(f'GPU available: {b.is_gpu_available}, GPU active: {b.is_gpu_active}'); assert b.is_gpu_active, 'GPU not active!'"
 
 # Verify data symlinks
 echo "--- Verifying data ---"

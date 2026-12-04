@@ -29,7 +29,8 @@ echo "GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || ec
 echo "Python: $(python --version)"
 
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"  # use this checkout
-python -c "import pycirclize" 2>/dev/null || pip install pycirclize --quiet
+python -c "import spatialgpu; b = spatialgpu.get_backend(); print(f'GPU available: {b.is_gpu_available}, GPU active: {b.is_gpu_active}'); assert b.is_gpu_active, 'GPU not active!'"
+python -c "import pycirclize" || { echo "ERROR: pycirclize missing in this env (pip install pycirclize)" >&2; exit 1; }
 
 # Verify data
 ls data/LIHC_CosMx/LIHC_CosMx.h5ad || { echo "ERROR: LIHC_CosMx h5ad not found. Run slurm_extract_cosmx.sh first."; exit 1; }
