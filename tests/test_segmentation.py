@@ -428,3 +428,71 @@ class TestSegmentCellsForwardsChannels:
         )
         segment_cells(image, model=model, channels=[1, 2], **kw)
         assert type(model).seen and all(c == [1, 2] for c in type(model).seen)
+
+
+def _random_labels(shape=(80, 90), n_cells=40, seed=0):
+    """Random touching cells, some on the image edge."""
+    from scipy import ndimage
+
+    rng = np.random.default_rng(seed)
+    seeds = np.zeros(shape, dtype=int)
+    ys, xs = rng.integers(0, shape[0], n_cells), rng.integers(0, shape[1], n_cells)
+    seeds[ys, xs] = np.arange(1, n_cells + 1)
+    dist, (iy, ix) = ndimage.distance_transform_edt(seeds == 0, return_indices=True)
+    labels = seeds[iy, ix]
+    labels[dist > 6] = 0  # background gaps between some cells
+    return labels
+
+
+def _boundaries_reference(masks, connectivity):
+    """The original per-cell erosion loop."""
+    from scipy import ndimage
+
+    eroded = np.zeros_like(masks)
+    struct = ndimage.generate_binary_structure(2, connectivity)
+    for cid in np.unique(masks):
+        if cid == 0:
+            continue
+        eroded[ndimage.binary_erosion(masks == cid, structure=struct)] = cid
+    return (masks > 0) & (eroded != masks)
+
+
+def _iou_reference(pred, gt, pred_ids, gt_ids):
+    """The original pairwise full-image loop."""
+    out = np.zeros((len(pred_ids), len(gt_ids)), dtype=np.float32)
+    for i, p in enumerate(pred_ids):
+        pm = pred == p
+        for j, g in enumerate(gt_ids):
+            gm = gt == g
+            union = np.sum(pm | gm)
+            if union > 0:
+                out[i, j] = np.sum(pm & gm) / union
+    return out
+
+
+class TestVectorizedSegmentationKernels:
+    """M18: vectorized boundaries / IoU equal the original per-cell loops."""
+
+    @pytest.mark.parametrize("connectivity", [1, 2])
+    @pytest.mark.parametrize("seed", [0, 1])
+    def test_boundaries_identical(self, connectivity, seed):
+        from spatialgpu.segmentation.utils import compute_boundaries
+
+        m = _random_labels(seed=seed)
+        np.testing.assert_array_equal(
+            compute_boundaries(m, connectivity=connectivity),
+            _boundaries_reference(m, connectivity),
+        )
+
+    @pytest.mark.parametrize("seed", [0, 1])
+    def test_iou_matrix_identical(self, seed):
+        from spatialgpu.segmentation.evaluation import _compute_iou_matrix_cpu
+
+        gt = _random_labels(seed=seed)
+        pred = np.roll(_random_labels(seed=seed + 10), 3, axis=1)
+        pred_ids = np.unique(pred)[1:]
+        gt_ids = np.unique(gt)[1:]
+        np.testing.assert_array_equal(
+            _compute_iou_matrix_cpu(pred, gt, pred_ids, gt_ids),
+            _iou_reference(pred, gt, pred_ids, gt_ids),
+        )

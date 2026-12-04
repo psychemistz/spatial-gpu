@@ -257,24 +257,43 @@ def _compute_iou_matrix_cpu(
     pred_ids: NDArray,
     gt_ids: NDArray,
 ) -> NDArray:
-    """Compute IoU matrix on CPU."""
-    n_pred = len(pred_ids)
-    n_gt = len(gt_ids)
+    """Compute IoU matrix on CPU.
 
-    iou_matrix = np.zeros((n_pred, n_gt), dtype=np.float32)
+    Overlaps of every (pred, gt) label pair come from one bincount over the
+    image (O(H*W)) instead of comparing full images for every pair.
+    """
+    pred_ids = np.asarray(pred_ids)
+    gt_ids = np.asarray(gt_ids)
+    iou_matrix = np.zeros((len(pred_ids), len(gt_ids)), dtype=np.float32)
+    if len(pred_ids) == 0 or len(gt_ids) == 0:
+        return iou_matrix
 
-    for i, pred_id in enumerate(pred_ids):
-        pred_mask = pred_masks == pred_id
-        for j, gt_id in enumerate(gt_ids):
-            gt_mask = gt_masks == gt_id
+    # Map labels to row/column positions; labels not listed map to -1
+    p_pos = _positions(pred_masks.ravel(), pred_ids)
+    g_pos = _positions(gt_masks.ravel(), gt_ids)
+    n_p, n_g = len(pred_ids), len(gt_ids)
 
-            intersection = np.sum(pred_mask & gt_mask)
-            union = np.sum(pred_mask | gt_mask)
+    both = (p_pos >= 0) & (g_pos >= 0)
+    inter = np.bincount(p_pos[both] * n_g + g_pos[both], minlength=n_p * n_g).reshape(
+        n_p, n_g
+    )
+    area_p = np.bincount(p_pos[p_pos >= 0], minlength=n_p)
+    area_g = np.bincount(g_pos[g_pos >= 0], minlength=n_g)
+    union = area_p[:, None] + area_g[None, :] - inter
 
-            if union > 0:
-                iou_matrix[i, j] = intersection / union
-
+    nz = union > 0
+    iou_matrix[nz] = inter[nz] / union[nz]
     return iou_matrix
+
+
+def _positions(labels: NDArray, ids: NDArray) -> NDArray:
+    """Index of each label in ``ids`` (-1 if absent)."""
+    order = np.argsort(ids)
+    sorted_ids = ids[order]
+    idx = np.searchsorted(sorted_ids, labels)
+    idx = np.clip(idx, 0, len(ids) - 1)
+    found = sorted_ids[idx] == labels
+    return np.where(found, order[idx], -1)
 
 
 def _compute_iou_matrix_gpu(

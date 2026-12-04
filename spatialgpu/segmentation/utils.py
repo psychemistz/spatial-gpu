@@ -96,23 +96,14 @@ def compute_boundaries(
     array
         Boolean boundary mask.
     """
-    # Erode masks
-    from scipy.ndimage import binary_erosion
-
-    eroded = np.zeros_like(masks)
-    for cid in np.unique(masks):
-        if cid == 0:
-            continue
-        cell_mask = masks == cid
-        if connectivity == 1:
-            struct = ndimage.generate_binary_structure(2, 1)
-        else:
-            struct = ndimage.generate_binary_structure(2, 2)
-        eroded_mask = binary_erosion(cell_mask, structure=struct)
-        eroded[eroded_mask] = cid
-
-    # Boundary is original minus eroded
-    boundaries = (masks > 0) & (eroded != masks)
+    # A labelled pixel is a boundary iff some neighbour (within the
+    # structuring element, image edge counting as background) has another
+    # label -- exactly what the per-cell binary_erosion loop computed, but in
+    # one pass instead of one full-image erosion per cell.
+    struct = ndimage.generate_binary_structure(2, 1 if connectivity == 1 else 2)
+    nbr_max = ndimage.maximum_filter(masks, footprint=struct, mode="constant", cval=0)
+    nbr_min = ndimage.minimum_filter(masks, footprint=struct, mode="constant", cval=0)
+    boundaries = (masks > 0) & ((nbr_max != masks) | (nbr_min != masks))
 
     return boundaries
 
