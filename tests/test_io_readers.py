@@ -1,0 +1,125 @@
+"""Tests for spatialgpu.io readers."""
+
+from __future__ import annotations
+
+import gzip
+
+import numpy as np
+import pandas as pd
+import pytest
+from scipy import io as sio
+from scipy import sparse
+
+pytest.importorskip("scanpy")
+
+GENES = ["GeneA", "GeneB", "GeneC"]
+CELLS = ["aaa-1", "bbb-1", "ccc-1", "ddd-1"]
+COUNTS = np.array([[1, 0, 3], [0, 2, 0], [4, 0, 1], [0, 0, 5]])  # cells x genes
+
+
+def _write_10x_h5(path):
+    import h5py
+
+    m = sparse.csc_matrix(COUNTS.T)  # genes x cells, 10x convention
+    with h5py.File(path, "w") as f:
+        g = f.create_group("matrix")
+        g["barcodes"] = np.array(CELLS, dtype="S")
+        g["data"] = m.data.astype(np.int32)
+        g["indices"] = m.indices.astype(np.int64)
+        g["indptr"] = m.indptr.astype(np.int64)
+        g["shape"] = np.array(m.shape, dtype=np.int32)
+        ft = g.create_group("features")
+        ft["id"] = np.array(GENES, dtype="S")
+        ft["name"] = np.array(GENES, dtype="S")
+        ft["feature_type"] = np.array(["Gene Expression"] * 3, dtype="S")
+        ft["genome"] = np.array(["Unknown"] * 3, dtype="S")
+        ft["_all_tag_keys"] = np.array(["genome"], dtype="S")
+
+
+def _write_mex(folder):
+    folder.mkdir()
+    with gzip.open(folder / "matrix.mtx.gz", "wb") as f:
+        sio.mmwrite(f, sparse.coo_matrix(COUNTS.T))
+    pd.DataFrame({"id": GENES, "name": GENES, "type": "Gene Expression"}).to_csv(
+        folder / "features.tsv.gz", sep="\t", header=False, index=False
+    )
+    pd.Series(CELLS).to_csv(
+        folder / "barcodes.tsv.gz", sep="\t", header=False, index=False
+    )
+
+
+def _cells_table(with_id=True, order=None):
+    order = list(range(len(CELLS))) if order is None else order
+    df = pd.DataFrame(
+        {
+            "cell_id": [CELLS[i] for i in order],
+            "x_centroid": [10.0 * i for i in order],
+            "y_centroid": [-5.0 * i for i in order],
+            "area": [100.0 + i for i in order],
+        }
+    )
+    return df if with_id else df.drop(columns="cell_id")
+
+
+@pytest.fixture
+def xenium_dir(tmp_path):
+    """Standard Xenium layout: top-level .h5 next to the MEX folder."""
+    _write_10x_h5(tmp_path / "cell_feature_matrix.h5")
+    _write_mex(tmp_path / "cell_feature_matrix")
+    _cells_table().to_csv(tmp_path / "cells.csv.gz", index=False)
+    return tmp_path
+
+
+def _check_counts(adata):
+    assert list(adata.obs_names) == CELLS
+    assert list(adata.var_names) == GENES
+    np.testing.assert_array_equal(adata.X.toarray(), COUNTS)
+
+
+class TestReadXenium:
+    def test_standard_layout_reads_top_level_h5(self, xenium_dir):
+        from spatialgpu.io import read_xenium
+
+        adata = read_xenium(xenium_dir, cells_file="cells.csv.gz")
+        _check_counts(adata)
+
+    def test_mex_folder_only(self, tmp_path):
+        from spatialgpu.io import read_xenium
+
+        _write_mex(tmp_path / "cell_feature_matrix")
+        adata = read_xenium(tmp_path, cells_file="cells.csv.gz")
+        _check_counts(adata)
+
+    def test_no_matrix_raises(self, tmp_path):
+        from spatialgpu.io import read_xenium
+
+        with pytest.raises(FileNotFoundError, match="cell_feature_matrix"):
+            read_xenium(tmp_path)
+
+    def test_cells_aligned_by_cell_id(self, xenium_dir):
+        from spatialgpu.io import read_xenium
+
+        _cells_table(order=[2, 0, 3, 1]).to_csv(
+            xenium_dir / "cells.csv.gz", index=False
+        )
+        adata = read_xenium(xenium_dir, cells_file="cells.csv.gz")
+        np.testing.assert_array_equal(
+            adata.obsm["spatial"][:, 0], [0.0, 10.0, 20.0, 30.0]
+        )
+        np.testing.assert_array_equal(adata.obs["area"], [100.0, 101.0, 102.0, 103.0])
+
+    def test_cells_without_id_and_wrong_row_count_raise(self, xenium_dir):
+        from spatialgpu.io import read_xenium
+
+        _cells_table(with_id=False).iloc[:3].to_csv(
+            xenium_dir / "cells.csv.gz", index=False
+        )
+        with pytest.raises(ValueError, match="cell_id"):
+            read_xenium(xenium_dir, cells_file="cells.csv.gz")
+
+    def test_cells_missing_some_ids_raise(self, xenium_dir):
+        from spatialgpu.io import read_xenium
+
+        _cells_table().iloc[:3].to_csv(xenium_dir / "cells.csv.gz", index=False)
+        with pytest.raises(ValueError, match="ddd-1"):
+            read_xenium(xenium_dir, cells_file="cells.csv.gz")

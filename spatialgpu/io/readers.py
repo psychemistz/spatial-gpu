@@ -100,17 +100,19 @@ def read_xenium(
 
     path = Path(path)
 
-    # Read cell feature matrix
-    matrix_path = path / cell_feature_matrix
-    if matrix_path.exists():
-        adata = sc.read_10x_h5(matrix_path / "cell_feature_matrix.h5")
+    # Read cell feature matrix: Xenium writes <name>.h5 at the top level and
+    # the same counts as a MEX folder <name>/ (matrix.mtx.gz, ...).
+    h5_path = path / f"{cell_feature_matrix}.h5"
+    mex_path = path / cell_feature_matrix
+    if h5_path.exists():
+        adata = sc.read_10x_h5(h5_path)
+    elif (mex_path / "matrix.mtx.gz").exists():
+        adata = sc.read_10x_mtx(mex_path)
     else:
-        # Try h5 file in main directory
-        h5_files = list(path.glob("*.h5"))
-        if h5_files:
-            adata = sc.read_10x_h5(h5_files[0])
-        else:
-            raise FileNotFoundError(f"No cell feature matrix found in {path}")
+        raise FileNotFoundError(
+            f"No cell feature matrix in {path}: expected {h5_path.name} or "
+            f"{mex_path.name}/matrix.mtx.gz"
+        )
 
     # Read cell metadata
     cells_path = path / cells_file
@@ -122,8 +124,21 @@ def read_xenium(
 
         # Match cell IDs
         if "cell_id" in cells.columns:
-            cells = cells.set_index("cell_id")
+            cells = cells.set_index(cells["cell_id"].astype(str)).drop(
+                columns="cell_id"
+            )
+            missing = adata.obs_names.difference(cells.index)
+            if len(missing) > 0:
+                raise ValueError(
+                    f"{len(missing)} cells in the matrix are missing from "
+                    f"{cells_file}, e.g. {list(missing[:3])}."
+                )
             cells = cells.loc[adata.obs_names]
+        elif len(cells) != adata.n_obs:
+            raise ValueError(
+                f"{cells_file} has no cell_id column and {len(cells)} rows for "
+                f"{adata.n_obs} cells; cannot match cells to the matrix."
+            )
 
         # Add spatial coordinates
         coord_cols = ["x_centroid", "y_centroid"]
