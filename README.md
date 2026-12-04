@@ -5,7 +5,7 @@
 [![CI](https://github.com/psychemistz/spatial-gpu/actions/workflows/ci.yml/badge.svg)](https://github.com/psychemistz/spatial-gpu/actions/workflows/ci.yml)
 [![Documentation](https://img.shields.io/badge/docs-GitHub%20Pages-blue)](https://psychemistz.github.io/spatial-gpu/)
 [![License](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](https://opensource.org/licenses/BSD-3-Clause)
-[![Python](https://img.shields.io/badge/python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12-blue)](https://www.python.org)
+[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)](https://www.python.org)
 
 spatial-gpu is a pure-Python reimplementation of [SpaCET](https://github.com/data2intelligence/SpaCET) with full GPU acceleration. The entire pipeline -- deconvolution, cell-cell interaction, gene set scoring, spatial correlation, and SecAct signaling -- runs on GPU when available, with automatic CPU fallback. Zero R dependency.
 

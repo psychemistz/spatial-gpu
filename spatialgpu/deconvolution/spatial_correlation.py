@@ -77,9 +77,6 @@ def cal_weights(
 
     backend = get_backend()
 
-    if backend.is_gpu_active and n_spots > 1000:
-        return _cal_weights_gpu(coords, n_spots, radius, sigma, diag_as_zero)
-
     logger.info(
         "Building weight matrix: %d spots, radius=%.0f um, sigma=%.0f.",
         n_spots,
@@ -87,36 +84,39 @@ def cal_weights(
         sigma,
     )
 
-    # KD-tree radius search
-    tree = KDTree(coords)
-    neighbors = tree.query_ball_tree(tree, r=radius)
-
-    # Flatten neighbor lists into COO triplets
-    row_list = []
-    col_list = []
-    for i, nbrs in enumerate(neighbors):
-        nbrs_arr = np.asarray(nbrs, dtype=np.intp)
-        # Exclude self
-        nbrs_arr = nbrs_arr[nbrs_arr != i]
-        if len(nbrs_arr) > 0:
-            row_list.append(np.full(len(nbrs_arr), i, dtype=np.intp))
-            col_list.append(nbrs_arr)
-
-    if row_list:
-        all_rows = np.concatenate(row_list)
-        all_cols = np.concatenate(col_list)
-        # Vectorized distance and weight computation
-        diffs = coords[all_rows] - coords[all_cols]
-        dists = np.sqrt(np.sum(diffs**2, axis=1))
-        valid = (dists > 0) & (dists <= radius)
-        all_rows = all_rows[valid]
-        all_cols = all_cols[valid]
-        dists = dists[valid]
-        all_vals = np.exp(-(dists**2) / (2.0 * sigma**2))
+    if backend.is_gpu_active and n_spots > 1000:
+        all_rows, all_cols, all_vals = _rbf_triplets_gpu(coords, n_spots, radius, sigma)
     else:
-        all_rows = np.array([], dtype=np.intp)
-        all_cols = np.array([], dtype=np.intp)
-        all_vals = np.array([], dtype=np.float64)
+        # KD-tree radius search
+        tree = KDTree(coords)
+        neighbors = tree.query_ball_tree(tree, r=radius)
+
+        # Flatten neighbor lists into COO triplets
+        row_list = []
+        col_list = []
+        for i, nbrs in enumerate(neighbors):
+            nbrs_arr = np.asarray(nbrs, dtype=np.intp)
+            # Exclude self
+            nbrs_arr = nbrs_arr[nbrs_arr != i]
+            if len(nbrs_arr) > 0:
+                row_list.append(np.full(len(nbrs_arr), i, dtype=np.intp))
+                col_list.append(nbrs_arr)
+
+        if row_list:
+            all_rows = np.concatenate(row_list)
+            all_cols = np.concatenate(col_list)
+            # Vectorized distance and weight computation
+            diffs = coords[all_rows] - coords[all_cols]
+            dists = np.sqrt(np.sum(diffs**2, axis=1))
+            valid = (dists > 0) & (dists <= radius)
+            all_rows = all_rows[valid]
+            all_cols = all_cols[valid]
+            dists = dists[valid]
+            all_vals = np.exp(-(dists**2) / (2.0 * sigma**2))
+        else:
+            all_rows = np.array([], dtype=np.intp)
+            all_cols = np.array([], dtype=np.intp)
+            all_vals = np.array([], dtype=np.float64)
 
     W = sparse.csr_matrix(
         (all_vals, (all_rows, all_cols)),
@@ -518,8 +518,8 @@ def _store_result(adata: ad.AnnData, mode: str, result_df: pd.DataFrame) -> None
     adata.uns[UNS_SPACET][KEY_SPATIAL_CORR][mode] = result_df
 
 
-def _cal_weights_gpu(coords, n_spots, radius, sigma, diag_as_zero):
-    """GPU implementation of cal_weights using chunked cdist."""
+def _rbf_triplets_gpu(coords, n_spots, radius, sigma):
+    """GPU radius search for cal_weights: COO (rows, cols, RBF weights)."""
     import cupy as cp
 
     from spatialgpu.core.gpu_ops import gpu_cdist
@@ -532,6 +532,10 @@ def _cal_weights_gpu(coords, n_spots, radius, sigma, diag_as_zero):
         end_i = min(i + chunk_size, n_spots)
         dists = gpu_cdist(coords_gpu[i:end_i], coords_gpu)
 
+        # Exclude self-pairs by index: gpu_cdist only zeroes self-distances
+        # for the first chunk, so later chunks leave tiny positive residuals.
+        self_cols = cp.arange(i, end_i)
+        dists[cp.arange(end_i - i), self_cols] = 0.0
         mask = (dists <= radius) & (dists > 0)
         local_rows, local_cols = cp.where(mask)
         d_vals = dists[mask]
@@ -550,18 +554,7 @@ def _cal_weights_gpu(coords, n_spots, radius, sigma, diag_as_zero):
         all_cols = np.array([], dtype=np.int64)
         all_vals = np.array([], dtype=np.float64)
 
-    W = sparse.csr_matrix((all_vals, (all_rows, all_cols)), shape=(n_spots, n_spots))
-
-    # Row-normalize (same as CPU path)
-    row_sums = np.asarray(W.sum(axis=1)).ravel()
-    row_sums[row_sums == 0] = 1.0
-    W = sparse.diags(1.0 / row_sums) @ W
-
-    if diag_as_zero:
-        W.setdiag(0)
-        W.eliminate_zeros()
-
-    return W
+    return all_rows, all_cols, all_vals
 
 
 def _vst_normalize(adata: ad.AnnData) -> np.ndarray:

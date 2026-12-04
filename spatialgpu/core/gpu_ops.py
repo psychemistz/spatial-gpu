@@ -390,25 +390,27 @@ def gpu_cdist(A, B):
         (n, m) CuPy array where entry [i, j] is the Euclidean distance
         between A[i] and B[j].
     """
-    import cupy as cp
+    try:
+        import cupy as cp
+
+        xp = cp.get_array_module(A)
+    except ImportError:  # NumPy input on a machine without CuPy
+        xp = np
 
     # ||a - b||^2 = ||a||^2 + ||b||^2 - 2 * a @ b.T
-    # This expansion is fast but suffers from catastrophic cancellation when
-    # A and B share identical rows (e.g. self-distance).  We clamp negatives
-    # to zero *before* sqrt, but tiny positive residuals (~eps * ||a||^2) can
-    # survive and produce spurious ~1e-8 distances after sqrt.  To fix this
-    # we detect the self-distance case (A is B) and zero the diagonal.
+    # This expansion is fast but suffers from catastrophic cancellation for
+    # (near-)identical rows: residuals of order eps * (||a||^2 + ||b||^2)
+    # survive and become spurious ~1e-8 distances after sqrt. Squared
+    # distances below that rounding level are zeroed.
     A_sq = (A * A).sum(axis=1, keepdims=True)  # (n, 1)
     B_sq = (B * B).sum(axis=1, keepdims=True)  # (m, 1)
     cross = A @ B.T  # (n, m)
-    dist_sq = A_sq + B_sq.T - 2.0 * cross
-    dist_sq = cp.maximum(dist_sq, 0.0)
+    scale = A_sq + B_sq.T
+    dist_sq = scale - 2.0 * cross
+    noise = 16 * xp.finfo(dist_sq.dtype).eps * scale
+    dist_sq = xp.where(dist_sq > noise, dist_sq, 0.0)
 
-    # Zero diagonal for self-distance to avoid floating-point artifacts
-    if A.data.ptr == B.data.ptr:
-        cp.fill_diagonal(dist_sq, 0.0)
-
-    return cp.sqrt(dist_sq)
+    return xp.sqrt(dist_sq)
 
 
 def gpu_bipartite_edge_swap(mat, n_swaps=None, seed=None):
@@ -491,6 +493,93 @@ def gpu_bipartite_edge_swap(mat, n_swaps=None, seed=None):
         edges_r[idx2] = r1
 
     return mat
+
+
+def bipartite_edge_swap_batch(
+    mat, n_perm, seed=None, xp=None, chunk_size=None, max_bytes=1 << 30
+):
+    """
+    Many independent degree-preserving bipartite edge swaps at once.
+
+    Each permutation runs the same chain as ``_bipartite_edge_swap`` in
+    ``spatialgpu.deconvolution.interaction`` (``5 * n_edges`` attempts on two
+    random edges, swapped when both endpoints differ and neither new edge
+    exists). Permutations are independent, so every step makes one attempt
+    in all permutations of a chunk with a few vectorized ops and no host
+    synchronisation; this is what makes the GPU path fast.
+
+    Parameters
+    ----------
+    mat : array-like
+        Binary adjacency matrix (n_ligands, n_receptors), on host.
+    n_perm : int
+        Number of permuted networks.
+    seed : int, optional
+        Random seed (reproducible for a given ``xp`` and ``chunk_size``).
+    xp : module, optional
+        ``cupy`` (default when importable) or ``numpy``.
+    chunk_size : int, optional
+        Permutations processed together (``chunk_size * n_ligands *
+        n_receptors`` bytes of adjacency). Default: as many as fit in
+        ``max_bytes``; fewer chunks mean fewer kernel launches.
+    max_bytes : int
+        Memory budget for the default ``chunk_size``.
+
+    Returns
+    -------
+    edges_l : numpy.ndarray
+        (n_edges,) ligand index of each edge; unchanged by swaps.
+    perm_r : numpy.ndarray
+        (n_perm, n_edges) receptor index of each edge in each permutation.
+    """
+    if xp is None:
+        import cupy as xp
+
+    mat = np.asarray(mat)
+    edges_l, edges_r = np.nonzero(mat == 1)
+    n_edges = int(edges_l.size)
+    n_l, n_r = mat.shape
+    if n_edges < 2:
+        return edges_l, np.tile(edges_r, (n_perm, 1))
+
+    n_swaps = 5 * n_edges
+    if chunk_size is None:
+        chunk_size = max(1, min(n_perm, max_bytes // (n_l * n_r)))
+    rs = xp.random.RandomState(seed)
+    lig = xp.asarray(edges_l)
+    out = []
+    for start in range(0, n_perm, chunk_size):
+        p = min(chunk_size, n_perm - start)
+        ar = xp.arange(p)
+        adj = xp.zeros((p, n_l, n_r), dtype=xp.int8)
+        adj[:, lig, xp.asarray(edges_r)] = 1
+        rec = xp.tile(xp.asarray(edges_r), (p, 1))
+        for block in range(0, n_swaps, 1024):
+            picks = rs.randint(0, n_edges, size=(min(1024, n_swaps - block), p, 2))
+            for step in range(picks.shape[0]):
+                i1, i2 = picks[step, :, 0], picks[step, :, 1]
+                l1, l2 = lig[i1], lig[i2]
+                r1, r2 = rec[ar, i1], rec[ar, i2]
+                old_12 = adj[ar, l1, r2]
+                old_21 = adj[ar, l2, r1]
+                ok = (
+                    (i1 != i2) & (l1 != l2) & (r1 != r2) & (old_12 == 0) & (old_21 == 0)
+                )
+                # Unconditional writes keep this sync-free: rejected attempts
+                # write back the values just read ((l1,r1) and (l2,r2) are
+                # edges, so 1).
+                adj[ar, l1, r1] = xp.where(ok, 0, 1).astype(xp.int8)
+                adj[ar, l2, r2] = xp.where(ok, 0, 1).astype(xp.int8)
+                adj[ar, l1, r2] = xp.where(ok, 1, old_12).astype(xp.int8)
+                adj[ar, l2, r1] = xp.where(ok, 1, old_21).astype(xp.int8)
+                rec[ar, i1] = xp.where(ok, r2, r1)
+                rec[ar, i2] = xp.where(ok, r1, r2)
+        out.append(rec)
+
+    perm_r = xp.concatenate(out)
+    if xp is not np:
+        perm_r = xp.asnumpy(perm_r)
+    return edges_l, perm_r
 
 
 def gpu_nmf(V, n_components, seed=None, max_iter=500, tol=1e-4):

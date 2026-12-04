@@ -243,3 +243,115 @@ class TestInteractionMatrix:
         )
 
         assert interaction.shape == (4, 4)
+
+
+def _gpu_available():
+    try:
+        import cupy as cp
+
+        cp.cuda.runtime.getDeviceCount()
+        return True
+    except Exception:
+        return False
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "cpu",
+        pytest.param(
+            "gpu",
+            marks=pytest.mark.skipif(not _gpu_available(), reason="No GPU"),
+        ),
+    ],
+)
+def test_knn_one_directional_edge_keeps_true_distance(backend):
+    import spatialgpu as sp
+    from spatialgpu.graph.neighbors import knn_graph
+
+    # k=1: 0<->1 mutual (d=1); 2->1 only (d=9)
+    coords = np.array([[0.0, 0.0], [1.0, 0.0], [10.0, 0.0]])
+    try:
+        sp.set_backend(backend)
+        _, dist = knn_graph(coords, n_neighbors=1)
+    finally:
+        sp.set_backend("auto")
+    dist = dist.toarray()
+    np.testing.assert_allclose(dist, dist.T)
+    assert dist[1, 2] == pytest.approx(9.0)
+    assert dist[0, 1] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("mode", ["F", "G"])
+def test_ripley_unimplemented_modes_raise(synthetic_adata, mode):
+    import spatialgpu as sp
+
+    with pytest.raises(NotImplementedError):
+        sp.graph.ripley(synthetic_adata, cluster_key="cluster", mode=mode, copy=True)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "cpu",
+        pytest.param(
+            "gpu",
+            marks=pytest.mark.skipif(not _gpu_available(), reason="No GPU"),
+        ),
+    ],
+)
+def test_knn_no_self_loops_with_duplicate_coords(backend):
+    import spatialgpu as sp
+    from spatialgpu.graph.neighbors import knn_graph
+
+    coords = np.array([[0.0, 0.0], [0.0, 0.0], [5.0, 0.0], [9.0, 0.0], [0.0, 0.0]])
+    try:
+        sp.set_backend(backend)
+        conn, _ = knn_graph(coords, n_neighbors=2)
+    finally:
+        sp.set_backend("auto")
+    assert conn.diagonal().sum() == 0
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="No GPU")
+def test_knn_gpu_matches_cpu_at_large_coordinates():
+    """float32 GPU distances must not drop true neighbours at Xenium scale."""
+    import spatialgpu as sp
+    from spatialgpu.graph.neighbors import knn_graph
+
+    rng = np.random.default_rng(0)
+    coords = rng.uniform(0, 20000, (2000, 2))
+    try:
+        sp.set_backend("cpu")
+        conn_cpu, dist_cpu = knn_graph(coords, n_neighbors=6)
+        sp.set_backend("gpu")
+        conn_gpu, dist_gpu = knn_graph(coords, n_neighbors=6)
+    finally:
+        sp.set_backend("auto")
+    assert conn_gpu.diagonal().sum() == 0
+    assert (conn_gpu != conn_cpu).nnz == 0
+    assert abs(dist_gpu - dist_cpu).max() < 1e-6
+
+
+@pytest.mark.parametrize(
+    "func",
+    [
+        "nhood_enrichment",
+        "co_occurrence",
+        "interaction_matrix",
+        "centrality_scores",
+        "ripley",
+    ],
+)
+def test_missing_cluster_labels_raise(synthetic_adata, func):
+    import spatialgpu as sp
+
+    sp.graph.spatial_neighbors(synthetic_adata, n_neighbors=6)
+    labels = synthetic_adata.obs["cluster"].copy()
+    labels.iloc[:5] = np.nan
+    synthetic_adata.obs["cluster"] = labels
+    kwargs = {"nhood_enrichment": {"n_perms": 5}, "ripley": {"n_simulations": 2}}
+    with pytest.raises(ValueError, match="missing"):
+        getattr(sp.graph, func)(
+            synthetic_adata, cluster_key="cluster", copy=True, **kwargs.get(func, {})
+        )

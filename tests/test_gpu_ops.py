@@ -264,7 +264,7 @@ class TestGPUNMF:
 
     @skipno_gpu
     def test_reconstruction(self):
-        """Reconstruction error should be less than 0.5 relative to ||V||."""
+        """Reconstruction error within 5% of the best possible rank-5 error."""
         import cupy as cp
 
         from spatialgpu.core.gpu_ops import gpu_nmf
@@ -279,7 +279,12 @@ class TestGPUNMF:
         err = np.linalg.norm(V_np - reconstruction)
         rel_err = err / np.linalg.norm(V_np)
 
-        assert rel_err < 0.5, f"Relative reconstruction error {rel_err:.4f} >= 0.5"
+        # No rank-5 factorisation beats the truncated SVD (~0.53 for this V)
+        s = np.linalg.svd(V_np, compute_uv=False)
+        best = np.sqrt((s[5:] ** 2).sum()) / np.linalg.norm(V_np)
+        assert (
+            rel_err < 1.05 * best
+        ), f"rel err {rel_err:.4f} vs rank-5 optimum {best:.4f}"
 
     @skipno_gpu
     def test_matches_sklearn(self):
@@ -403,6 +408,30 @@ class TestGPUBipartiteEdgeSwap:
         ), f"Edge count changed: {n_edges_before} -> {n_edges_after}"
 
 
+class TestBatchedEdgeSwapGPU:
+    """bipartite_edge_swap_batch on CuPy (CPU behaviour is in test_interaction)."""
+
+    @skipno_gpu
+    def test_degrees_preserved_and_rewired_on_gpu(self):
+        import cupy as cp
+
+        from spatialgpu.core.gpu_ops import bipartite_edge_swap_batch
+
+        rng = np.random.default_rng(0)
+        mat = (rng.random((40, 50)) > 0.9).astype(np.int32)
+        edges_l, perm_r = bipartite_edge_swap_batch(mat, n_perm=300, seed=1, xp=cp)
+        assert isinstance(perm_r, np.ndarray) and perm_r.shape == (300, mat.sum())
+        kept = []
+        for p in range(300):
+            m = np.zeros_like(mat)
+            np.add.at(m, (edges_l, perm_r[p]), 1)
+            assert m.max() == 1
+            np.testing.assert_array_equal(m.sum(1), mat.sum(1))
+            np.testing.assert_array_equal(m.sum(0), mat.sum(0))
+            kept.append((m * mat).sum() / mat.sum())
+        assert np.mean(kept) < 0.6
+
+
 class TestGPUTrustConstr:
     """Tests for gpu_solve_qp and gpu_solve_qp_batch vs scipy trust-constr."""
 
@@ -519,3 +548,37 @@ class TestGPUTrustConstr:
         )
 
         np.testing.assert_allclose(X_gpu, X_ref, atol=1e-3)
+
+
+class TestCdistSelfDistance:
+    """gpu_cdist zeroes rounding residue, not entries chosen by memory address.
+
+    Array-module generic, so these also run on NumPy without a GPU.
+    """
+
+    def test_equal_arrays_in_separate_buffers_have_zero_diagonal(self):
+        from spatialgpu.core.gpu_ops import gpu_cdist
+
+        rng = np.random.default_rng(42)
+        A = rng.random((200, 2)) * 1000
+        d = gpu_cdist(A, A.copy())
+        np.testing.assert_array_equal(np.diag(d), 0.0)
+
+    def test_strided_view_sharing_memory_keeps_true_distances(self):
+        from spatialgpu.core.gpu_ops import gpu_cdist
+
+        X = np.arange(10, dtype=np.float64)[:, None] * np.array([[1.0, 0.0]])
+        d = gpu_cdist(X[::2], X)  # same data pointer, different points
+        np.testing.assert_allclose(d, scipy_cdist(X[::2], X), atol=1e-9)
+
+    @skipno_gpu
+    def test_matches_numpy_on_gpu(self):
+        import cupy as cp
+
+        from spatialgpu.core.gpu_ops import gpu_cdist
+
+        rng = np.random.default_rng(1)
+        A = rng.random((300, 2)) * 1000
+        d = cp.asnumpy(gpu_cdist(cp.asarray(A), cp.asarray(A.copy())))
+        np.testing.assert_array_equal(np.diag(d), 0.0)
+        np.testing.assert_allclose(d, scipy_cdist(A, A), atol=1e-6)

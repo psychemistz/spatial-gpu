@@ -67,13 +67,9 @@ def nhood_enrichment(
     backend = get_backend()
 
     # Get cluster labels
-    clusters = adata.obs[cluster_key]
-    if hasattr(clusters, "cat"):
-        categories = clusters.cat.categories.tolist()
-        cluster_idx = clusters.cat.codes.values
-    else:
-        categories = sorted(clusters.unique())
-        cluster_idx = np.array([categories.index(c) for c in clusters])
+    from spatialgpu.graph.utils import get_cluster_codes
+
+    categories, cluster_idx = get_cluster_codes(adata, cluster_key)
 
     n_clusters = len(categories)
 
@@ -295,20 +291,14 @@ def co_occurrence(
     ... )
     """
     from spatialgpu.core.backend import get_backend
-    from spatialgpu.graph.utils import get_spatial_coords
+    from spatialgpu.graph.utils import get_cluster_codes, get_spatial_coords
 
     backend = get_backend()
 
     coords = get_spatial_coords(adata, spatial_key=spatial_key)
 
     # Get cluster labels
-    clusters = adata.obs[cluster_key]
-    if hasattr(clusters, "cat"):
-        categories = clusters.cat.categories.tolist()
-        cluster_idx = clusters.cat.codes.values
-    else:
-        categories = sorted(clusters.unique())
-        cluster_idx = np.array([categories.index(c) for c in clusters])
+    categories, cluster_idx = get_cluster_codes(adata, cluster_key)
 
     n_clusters = len(categories)
 
@@ -492,13 +482,9 @@ def interaction_matrix(
     Otherwise stores in `adata.uns[f'{cluster_key}_interaction_matrix']`.
     """
     # Get cluster labels
-    clusters = adata.obs[cluster_key]
-    if hasattr(clusters, "cat"):
-        categories = clusters.cat.categories.tolist()
-        cluster_idx = clusters.cat.codes.values
-    else:
-        categories = sorted(clusters.unique())
-        cluster_idx = np.array([categories.index(c) for c in clusters])
+    from spatialgpu.graph.utils import get_cluster_codes
+
+    categories, cluster_idx = get_cluster_codes(adata, cluster_key)
 
     n_clusters = len(categories)
 
@@ -564,13 +550,9 @@ def centrality_scores(
     adj = adata.obsp[connectivity_key]
 
     # Get cluster labels
-    clusters = adata.obs[cluster_key]
-    if hasattr(clusters, "cat"):
-        categories = clusters.cat.categories.tolist()
-        cluster_idx = clusters.cat.codes.values
-    else:
-        categories = sorted(clusters.unique())
-        cluster_idx = np.array([categories.index(c) for c in clusters])
+    from spatialgpu.graph.utils import get_cluster_codes
+
+    categories, cluster_idx = get_cluster_codes(adata, cluster_key)
 
     n_clusters = len(categories)
     n_cells = len(cluster_idx)

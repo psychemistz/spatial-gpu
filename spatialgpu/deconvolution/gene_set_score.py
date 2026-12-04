@@ -69,12 +69,19 @@ def gene_set_score(
 def _ucell_score(
     adata: ad.AnnData,
     gene_sets: dict[str, list[str]],
+    max_rank: int = 1500,
 ) -> pd.DataFrame:
-    """Compute UCell-like gene set scores.
+    """Compute UCell gene set scores.
 
-    UCell algorithm: For each cell, rank all genes. For each gene set,
-    compute the Mann-Whitney U statistic based on the ranks of the
-    gene set members. Score = 1 - (U / (n_set * n_rest)).
+    Matches ``UCell::ScoreSignatures_UCell`` defaults (as called by SpaCET):
+    genes are ranked per spot by decreasing expression (ties averaged),
+    ranks are capped at ``max_rank`` (at most the number of genes), genes
+    absent from the data are imputed at ``max_rank``, and for a signature of
+    n genes with rank sum R::
+
+        score = 1 - (R - n(n+1)/2) / (n * max_rank - n(n+1)/2)
+
+    clipped at 0. Negative ("gene-") signatures are not supported.
 
     Parameters
     ----------
@@ -82,6 +89,8 @@ def _ucell_score(
         Data with counts in X.
     gene_sets : dict
         Gene set name -> list of gene symbols.
+    max_rank : int
+        UCell ``maxRank``.
 
     Returns
     -------
@@ -92,12 +101,17 @@ def _ucell_score(
     spot_names = np.array(adata.obs_names)
     n_spots = X.shape[0]
     n_genes = X.shape[1]
+    max_rank = min(max_rank, n_genes)
+
+    too_long = [k for k, v in gene_sets.items() if len(v) > max_rank]
+    if too_long:
+        raise ValueError(
+            f"Signatures {too_long} have more genes than maxRank={max_rank}."
+        )
 
     # Rank genes per spot (descending, so highest expression = rank 1)
     X_dense = ensure_dense(X)
 
-    # Vectorized ranking: argsort twice gives ordinal ranks, then handle ties
-    # For "average" tie-breaking we use scipy rankdata but batch via apply
     from spatialgpu.core.backend import get_backend
 
     backend = get_backend()
@@ -107,7 +121,7 @@ def _ucell_score(
 
         from spatialgpu.core.gpu_ops import gpu_rankdata
 
-        X_gpu = cp.asarray(X_dense.astype(np.float32))
+        X_gpu = cp.asarray(X_dense.astype(np.float64))
         ranks = cp.asnumpy(n_genes + 1 - gpu_rankdata(X_gpu, method="average", axis=1))
     else:
         from scipy.stats import rankdata
@@ -119,26 +133,22 @@ def _ucell_score(
             axis=1,
             arr=X_dense,
         )
+    ranks = np.minimum(ranks, max_rank)
 
+    gene_index = {g: i for i, g in enumerate(gene_names)}
     results = {}
     for set_name, genes in gene_sets.items():
-        # Find genes present in the data
-        gene_mask = np.isin(gene_names, genes)
-        n_set = gene_mask.sum()
-
+        n_set = len(genes)
         if n_set == 0:
             results[set_name] = np.zeros(n_spots)
             continue
 
-        # Get ranks of gene set members for each spot
-        set_ranks = ranks[:, gene_mask]  # (n_spots, n_set)
-
-        # UCell score: 1 - mean_rank / n_genes
-        # This is a simplified version of the U-statistic approach
-        mean_rank = set_ranks.mean(axis=1)
-        scores = 1 - mean_rank / n_genes
-
-        results[set_name] = scores
+        present = [gene_index[g] for g in genes if g in gene_index]
+        n_missing = n_set - len(present)
+        rank_sum = n_missing * max_rank + ranks[:, present].sum(axis=1)
+        rank_sum_min = n_set * (n_set + 1) / 2
+        scores = 1 - (rank_sum - rank_sum_min) / (n_set * max_rank - rank_sum_min)
+        results[set_name] = np.maximum(scores, 0.0)
 
     score_df = pd.DataFrame(results, index=spot_names).T
     return score_df

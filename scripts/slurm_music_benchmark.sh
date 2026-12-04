@@ -4,16 +4,20 @@
 #SBATCH --mem=64g
 #SBATCH --cpus-per-task=8
 #SBATCH --time=4:00:00
-#SBATCH --output=/data/parks34/projects/0sigdiscov/pkg_dev/spatial-gpu/validation_results/music_benchmark_%j.out
-#SBATCH --error=/data/parks34/projects/0sigdiscov/pkg_dev/spatial-gpu/validation_results/music_benchmark_%j.err
+#SBATCH --output=validation_results/music_benchmark_%j.out
+#SBATCH --error=validation_results/music_benchmark_%j.err
 
 set -euo pipefail
 
-cd /vf/users/parks34/projects/0sigdiscov/pkg_dev/spatial-gpu
+# From the repo root: mkdir -p validation_results && sbatch scripts/<this script>
+cd "${SLURM_SUBMIT_DIR:?submit with sbatch from the repo root}"
 
-source ~/bin/myconda
-conda activate secactpy
-module load R/4.3
+eval "$(conda shell.bash hook)"
+conda activate "${SPATIALGPU_CONDA_ENV:-secactpy}" || {
+    echo "ERROR: conda env ${SPATIALGPU_CONDA_ENV:-secactpy} not found; set SPATIALGPU_CONDA_ENV" >&2
+    exit 1
+}
+module load R/4.4.3
 
 echo "=== MuSiC Benchmark on Real BRCA Pseudobulk ==="
 echo "Start: $(date)"

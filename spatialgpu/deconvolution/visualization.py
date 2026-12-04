@@ -216,6 +216,12 @@ def visualize_spatial_feature(
 
     if not values_dict:
         raise ValueError("No valid features to plot.")
+    for feat, vals in values_dict.items():
+        if len(vals) != adata.n_obs:
+            raise ValueError(
+                f"Feature '{feat}' has {len(vals)} values but adata has "
+                f"{adata.n_obs} spots; cannot align values to coordinates."
+            )
 
     features = list(values_dict.keys())
     n_features = len(features)
@@ -790,6 +796,15 @@ def _get_spot_coordinates(adata: ad.AnnData) -> np.ndarray:
     return coords
 
 
+def _align_to_spots(df: pd.DataFrame, adata: ad.AnnData, **kwargs) -> pd.DataFrame:
+    """Reindex a features x spots DataFrame onto ``adata.obs_names``.
+
+    Result matrices can cover a subset of spots (e.g. deconvolution drops
+    zero-count spots), so positional matching against coordinates is wrong.
+    """
+    return df.reindex(columns=adata.obs_names, **kwargs)
+
+
 def _prepare_data(
     adata: ad.AnnData,
     spatial_type: str,
@@ -817,9 +832,12 @@ def _prepare_data(
         "GeneSetScore": (_prepare_gene_set_score, (spatial_features, spacet)),
         "SecretedProteinActivity": (
             _prepare_secreted_protein_activity,
-            (spatial_features, spacet),
+            (adata, spatial_features, spacet),
         ),
-        "SignalingPattern": (_prepare_signaling_pattern, (spatial_features, spacet)),
+        "SignalingPattern": (
+            _prepare_signaling_pattern,
+            (adata, spatial_features, spacet),
+        ),
         "metaData": (_prepare_metadata, (adata, spatial_features)),
     }
 
@@ -931,6 +949,7 @@ def _prepare_cell_fraction(
     if spatial_features is None or "All" in (spatial_features or []):
         spatial_features = list(prop_mat.index)
 
+    prop_mat = _align_to_spots(prop_mat, adata)
     mat = {}
     for ct in spatial_features:
         if ct in prop_mat.index:
@@ -973,8 +992,8 @@ def _prepare_most_abundant(
         sub_mat = prop_mat.loc[available]
 
         # For each spot, find the most abundant cell type
-        most_abundant = sub_mat.idxmax(axis=0).values
-        mat[feature] = most_abundant
+        most_abundant = sub_mat.idxmax(axis=0)
+        mat[feature] = most_abundant.reindex(adata.obs_names).values
 
     return mat, "Cell Type", True
 
@@ -1053,6 +1072,7 @@ def _prepare_gene_set_score(
 
 
 def _prepare_secreted_protein_activity(
+    adata: ad.AnnData,
     spatial_features: list[str] | None,
     spacet: dict,
 ) -> tuple[dict[str, np.ndarray], str, bool]:
@@ -1067,6 +1087,7 @@ def _prepare_secreted_protein_activity(
 
     mat = {}
     if isinstance(zscore, pd.DataFrame):
+        zscore = _align_to_spots(zscore, adata)
         for feat in spatial_features:
             if feat in zscore.index:
                 mat[feat] = zscore.loc[feat].values.astype(float)
@@ -1074,6 +1095,7 @@ def _prepare_secreted_protein_activity(
 
 
 def _prepare_signaling_pattern(
+    adata: ad.AnnData,
     spatial_features: list[str] | None,
     spacet: dict,
 ) -> tuple[dict[str, np.ndarray], str, bool]:
@@ -1090,6 +1112,7 @@ def _prepare_signaling_pattern(
 
     mat = {}
     if isinstance(signal_h, pd.DataFrame):
+        signal_h = _align_to_spots(signal_h, adata)
         for feat in spatial_features:
             if feat in signal_h.index:
                 mat[feat] = signal_h.loc[feat].values.astype(float)
@@ -1267,7 +1290,8 @@ def _plot_cell_type_composition(
     if LABEL_UNIDENTIFIABLE in prop_mat.index:
         available.append(LABEL_UNIDENTIFIABLE)
 
-    sub_mat = prop_mat.loc[available].values.T  # (n_spots, n_cell_types)
+    # (n_spots, n_cell_types); spots absent from propMat get no pie
+    sub_mat = _align_to_spots(prop_mat.loc[available], adata, fill_value=0.0).values.T
 
     if colors is None:
         colors = _CELLTYPE_PALETTE[: len(available)]

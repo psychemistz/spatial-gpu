@@ -4,15 +4,19 @@
 #SBATCH --mem=64g
 #SBATCH --cpus-per-task=4
 #SBATCH --time=4:00:00
-#SBATCH --output=/data/parks34/projects/0sigdiscov/pkg_dev/spatial-gpu/validation_results/download_brca_%j.out
-#SBATCH --error=/data/parks34/projects/0sigdiscov/pkg_dev/spatial-gpu/validation_results/download_brca_%j.err
+#SBATCH --output=validation_results/download_brca_%j.out
+#SBATCH --error=validation_results/download_brca_%j.err
 
 set -euo pipefail
 
-cd /vf/users/parks34/projects/0sigdiscov/pkg_dev/spatial-gpu
+# From the repo root: mkdir -p validation_results && sbatch scripts/<this script>
+cd "${SLURM_SUBMIT_DIR:?submit with sbatch from the repo root}"
 
-source ~/bin/myconda
-conda activate secactpy
+eval "$(conda shell.bash hook)"
+conda activate "${SPATIALGPU_CONDA_ENV:-secactpy}" || {
+    echo "ERROR: conda env ${SPATIALGPU_CONDA_ENV:-secactpy} not found; set SPATIALGPU_CONDA_ENV" >&2
+    exit 1
+}
 
 echo "=== Download and preprocess Wu et al. 2021 BRCA scRNA-seq (GSE176078) ==="
 echo "Start: $(date)"

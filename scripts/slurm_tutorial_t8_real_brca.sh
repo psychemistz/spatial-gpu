@@ -1,20 +1,25 @@
 #!/bin/bash
 #SBATCH --job-name=sgpu_t8r
 #SBATCH --partition=gpu
-#SBATCH --gres=gpu:a100:1
+#SBATCH --gres=gpu:1
+#SBATCH --constraint="x6710E|x6346"
 #SBATCH --mem=64g
 #SBATCH --cpus-per-task=8
 #SBATCH --time=4:00:00
-#SBATCH --output=/data/parks34/projects/0sigdiscov/pkg_dev/spatial-gpu/validation_results/tutorial_t8_real_%j.out
-#SBATCH --error=/data/parks34/projects/0sigdiscov/pkg_dev/spatial-gpu/validation_results/tutorial_t8_real_%j.err
+#SBATCH --output=validation_results/tutorial_t8_real_%j.out
+#SBATCH --error=validation_results/tutorial_t8_real_%j.err
 
 set -euo pipefail
 
-cd /vf/users/parks34/projects/0sigdiscov/pkg_dev/spatial-gpu
+# From the repo root: mkdir -p validation_results && sbatch scripts/<this script>
+cd "${SLURM_SUBMIT_DIR:?submit with sbatch from the repo root}"
 
-source ~/bin/myconda
-conda activate secactpy
-module load CUDA/12 cuDNN
+eval "$(conda shell.bash hook)"
+conda activate "${SPATIALGPU_CONDA_ENV:-secactpy}" || {
+    echo "ERROR: conda env ${SPATIALGPU_CONDA_ENV:-secactpy} not found; set SPATIALGPU_CONDA_ENV" >&2
+    exit 1
+}
+module load cuda/12.8
 
 echo "=== Tutorial 8b: Real BRCA Pseudobulk Benchmark (GPU) ==="
 echo "Start: $(date)"
@@ -22,7 +27,7 @@ echo "Node: $(hostname)"
 echo "GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || echo 'N/A')"
 echo "Python: $(python --version)"
 
-pip install -e . --quiet 2>/dev/null || true
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"  # use this checkout
 
 # Verify data
 ls data/BRCA_scRNA/BRCA_scRNA_full.h5ad || { echo "ERROR: BRCA scRNA data not found. Run slurm_download_brca_scrna.sh first."; exit 1; }

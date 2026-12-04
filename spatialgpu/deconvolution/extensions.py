@@ -590,7 +590,15 @@ def generate_ref(
     sc_annotation = sc_annotation.copy()
     sc_annotation.index = sc_annotation["cellID"].astype(str).values
 
-    # Ensure consistent ordering
+    # Ensure consistent ordering: cell_types must follow sc_counts columns
+    count_cells = sc_counts.columns.astype(str)
+    missing = count_cells.difference(sc_annotation.index)
+    if len(missing) > 0:
+        raise ValueError(
+            f"{len(missing)} cells in sc_counts have no annotation, "
+            f"e.g. {list(missing[:3])}."
+        )
+    sc_annotation = sc_annotation.loc[count_cells]
     cell_types = sc_annotation[COL_CELLTYPE].values.astype(str)
 
     gene_names = np.array(sc_counts.index)
@@ -1217,18 +1225,19 @@ def _de_ttest_python(
     p_values = 2 * stats.t.sf(np.abs(t_stat), df)
     logfc = mean1 - mean2
 
+    if len(p_values) == 0:
+        return []
+
+    # Like limma's topTable: BH-adjust over all genes, then take the top n
+    p_values = np.where(np.isnan(p_values), 1.0, p_values)
+    _, fdr, _, _ = multipletests(p_values, method="fdr_bh")
+
     sorted_idx = np.argsort(-t_stat)
     top_idx = sorted_idx[: min(n_top, len(sorted_idx))]
 
     top_genes = gene_names[top_idx]
     top_logfc = logfc[top_idx]
-    top_pvals = p_values[top_idx]
-
-    if len(top_pvals) > 0:
-        top_pvals = np.where(np.isnan(top_pvals), 1.0, top_pvals)
-        _, top_fdr, _, _ = multipletests(top_pvals, method="fdr_bh")
-    else:
-        return []
+    top_fdr = fdr[top_idx]
 
     pass_mask = (top_logfc > logfc_cutoff) & (top_fdr < fdr_cutoff)
     return list(top_genes[pass_mask])

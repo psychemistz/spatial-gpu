@@ -68,3 +68,58 @@ class TestGeneSetScore:
         scores = result.uns["spacet"]["GeneSetScore"]
         assert "SetA" in scores.index
         assert "SetB" in scores.index
+
+
+def _adata_from(X, genes):
+    import anndata as ad
+
+    adata = ad.AnnData(X=np.asarray(X, dtype=np.float64))
+    adata.var_names = pd.Index(genes)
+    adata.obs_names = pd.Index([f"s{i}" for i in range(adata.n_obs)])
+    return adata
+
+
+class TestUCellFormula:
+    """Scores follow UCell::ScoreSignatures_UCell (SpaCET.GeneSetScore)."""
+
+    def test_hand_computed_with_max_rank(self):
+        from spatialgpu.deconvolution.gene_set_score import _ucell_score
+
+        # One spot, descending expression -> ranks 1..5; maxRank=3
+        adata = _adata_from([[5, 4, 3, 2, 1]], ["g1", "g2", "g3", "g4", "g5"])
+        sets = {
+            "top": ["g1", "g2"],  # ranks 1,2 -> sum 3 = min -> 1
+            "mid": ["g2", "g3"],  # ranks 2,3 -> 1 - (5-3)/(6-3) = 1/3
+            "low": ["g4", "g5"],  # capped 3,3 -> 0
+            "missing": ["g1", "absent"],  # 1 + imputed 3 -> 1 - 1/3 = 2/3
+        }
+        scores = _ucell_score(adata, sets, max_rank=3)["s0"]
+        np.testing.assert_allclose(
+            scores.loc[["top", "mid", "low", "missing"]].values,
+            [1.0, 1 / 3, 0.0, 2 / 3],
+        )
+
+    def test_ties_use_average_rank(self):
+        from spatialgpu.deconvolution.gene_set_score import _ucell_score
+
+        # g1,g2 tie for ranks 1-2 -> 1.5 each; g3..g5 tie for 3-5 -> 4 each
+        adata = _adata_from([[7, 7, 0, 0, 0]], ["g1", "g2", "g3", "g4", "g5"])
+        scores = _ucell_score(adata, {"a": ["g1", "g3"]}, max_rank=5)["s0"]
+        # sum = 1.5 + 4 = 5.5, min = 3, denom = 2*5 - 3 = 7
+        np.testing.assert_allclose(scores["a"], 1 - 2.5 / 7)
+
+    def test_genes_beyond_default_max_rank_score_zero(self):
+        from spatialgpu.deconvolution.gene_set_score import _ucell_score
+
+        n = 4000
+        genes = [f"g{i}" for i in range(n)]
+        adata = _adata_from([np.arange(n, 0, -1)], genes)  # g_i has rank i+1
+        scores = _ucell_score(adata, {"deep": genes[2990:3000]})["s0"]
+        assert scores["deep"] == 0.0
+
+    def test_signature_longer_than_max_rank_raises(self):
+        from spatialgpu.deconvolution.gene_set_score import _ucell_score
+
+        adata = _adata_from([[3, 2, 1]], ["g1", "g2", "g3"])
+        with pytest.raises(ValueError, match="maxRank"):
+            _ucell_score(adata, {"big": ["g1", "g2", "g3"]}, max_rank=2)

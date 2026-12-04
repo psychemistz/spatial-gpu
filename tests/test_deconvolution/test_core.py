@@ -210,3 +210,138 @@ class TestNumericalEquivalence:
         mp = r_validation_data["malProp"]
         assert mp.min().min() >= -1e-10
         assert mp.max().max() <= 1 + 1e-10
+
+
+def test_normalize_level1_alt_fully_malignant_spot_is_zero_not_nan():
+    from spatialgpu.deconvolution.core import _normalize_level1
+
+    spots = np.array(["s0", "s1"])
+    prop = pd.DataFrame(
+        [[1.0, 0.4], [0.0, 0.3], [0.0, 0.1]],
+        index=["Malignant", "CAF", "Endothelial"],
+        columns=spots,
+    )
+    out = _normalize_level1(prop, "deconvWithSC_alt", True, spots)
+    assert not out.isna().any().any()
+    np.testing.assert_allclose(out["s0"].values, [1.0, 0.0, 0.0])
+    np.testing.assert_allclose(out["s1"].values, [0.4, 0.45, 0.15])
+
+
+def test_r_compat_uses_constr_optim_even_when_gpu_active(monkeypatch):
+    """solver='r_compat' promises R's constrOptim, not the GPU approximation."""
+    import types
+
+    import spatialgpu.core.backend as backend_mod
+    import spatialgpu.deconvolution.core as core
+
+    rng = np.random.default_rng(0)
+    A = rng.random((30, 3))
+    B = A @ rng.dirichlet([1, 1, 1], 4).T * 0.7
+    theta_sum = np.full(4, 0.7)
+    pp_min = np.full(4, 0.01)
+    pp_max = np.full(4, 0.7)
+    expected = _solve_constrained_batch(
+        A, B, 3, theta_sum, pp_min, pp_max, solver="r_compat"
+    )
+
+    def _no_gpu_qp(*args, **kwargs):
+        raise AssertionError("approximate GPU solver used for r_compat")
+
+    fake = types.SimpleNamespace(is_gpu_active=True)
+    monkeypatch.setattr(backend_mod, "get_backend", lambda: fake)
+    monkeypatch.setattr(core, "_solve_trust_constr_gpu", _no_gpu_qp)
+    got = _solve_constrained_batch(
+        A, B, 3, theta_sum, pp_min, pp_max, solver="r_compat"
+    )
+    np.testing.assert_array_equal(got, expected)
+
+
+def _enumerate_qp(Q, c, lo, hi):
+    """Exact min ½x'Qx + c'x s.t. x >= 0, lo <= sum(x) <= hi (small k)."""
+    import itertools
+
+    k = len(c)
+    best, best_f = None, np.inf
+    for r in range(1, k + 1):
+        for S in itertools.combinations(range(k), r):
+            S = list(S)
+            H, g = Q[np.ix_(S, S)], -c[S]
+            for target in (None, lo, hi):
+                try:
+                    if target is None:
+                        xs = np.linalg.solve(H, g)
+                    else:
+                        K = np.block(
+                            [[H, np.ones((r, 1))], [np.ones((1, r)), np.zeros((1, 1))]]
+                        )
+                        xs = np.linalg.solve(K, np.r_[g, target])[:r]
+                except np.linalg.LinAlgError:
+                    continue
+                if np.any(xs < -1e-12):
+                    continue
+                x = np.zeros(k)
+                x[S] = np.maximum(xs, 0)
+                if not lo - 1e-9 <= x.sum() <= hi + 1e-9:
+                    continue
+                f = 0.5 * x @ Q @ x + c @ x
+                if f < best_f:
+                    best, best_f = x, f
+    return best
+
+
+class TestExactQP:
+    """Batched interior-point solver for the Level-2 QP (NumPy/CuPy)."""
+
+    @staticmethod
+    def _problems(n, k, band, seed):
+        rng = np.random.default_rng(seed)
+        A = rng.gamma(0.5, 2000, (300, k))  # CPM-scale, ill-conditioned columns
+        X = rng.dirichlet(np.full(k, 0.5), n) * 0.7
+        B = (A @ X.T) * rng.lognormal(0, 0.3, (300, n))
+        Q = np.broadcast_to(A.T @ A, (n, k, k)).copy()
+        c = -(A.T @ B).T
+        hi = np.full(n, 0.7)
+        lo = hi - band
+        return Q, c, lo, hi
+
+    @pytest.mark.parametrize("band", [2e-5, 0.5])
+    @pytest.mark.parametrize("k", [2, 4, 6])
+    def test_matches_enumeration(self, k, band):
+        from spatialgpu.deconvolution.core import _qp_box_sum_ipm
+
+        Q, c, lo, hi = self._problems(25, k, band, seed=k)
+        x = _qp_box_sum_ipm(Q, c, lo, hi, xp=np)
+        for i in range(len(c)):
+            ref = _enumerate_qp(Q[i], c[i], lo[i], hi[i])
+            np.testing.assert_allclose(x[i], ref, atol=1e-7, err_msg=f"spot {i}")
+
+    def test_feasible(self):
+        from spatialgpu.deconvolution.core import _qp_box_sum_ipm
+
+        Q, c, lo, hi = self._problems(50, 5, 2e-5, seed=9)
+        x = _qp_box_sum_ipm(Q, c, lo, hi, xp=np)
+        assert (x >= 0).all()
+        assert (x.sum(1) >= lo - 1e-9).all() and (x.sum(1) <= hi + 1e-9).all()
+
+    def test_auto_level2_never_worse_than_constr_optim(self):
+        """Exact 'auto' reaches an objective <= R's constrOptim ('r_compat')."""
+        rng = np.random.default_rng(0)
+        k = 4
+        A = rng.gamma(0.5, 2000, (200, k))
+        B = A @ (rng.dirichlet(np.ones(k), 6).T * 0.6) * rng.lognormal(0, 0.3, (200, 6))
+        ts = np.full(6, 0.6)
+        args = (A, B, k, ts - 1e-5, ts - 2e-5, ts)
+        x_auto = _solve_constrained_batch(*args, solver="auto")
+        x_r = _solve_constrained_batch(*args, solver="r_compat")
+        for i in range(6):
+            b = B[:, i]
+            w = 1 / (A @ _qp_pass1(A, b, ts[i] - 2e-5, ts[i]) + 1)
+
+            def f(x, b=b, w=w):
+                return np.sum((A @ x - b) ** 2 * w)
+
+            assert f(x_auto[:, i]) <= f(x_r[:, i]) * (1 + 1e-9)
+
+
+def _qp_pass1(A, b, lo, hi):
+    return _enumerate_qp(A.T @ A, -A.T @ b, lo, hi)

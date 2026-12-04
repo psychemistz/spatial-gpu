@@ -290,16 +290,13 @@ def cci_lr_network_score(
     if backend.is_gpu_active:
         import cupy as cp
 
-        from spatialgpu.core.gpu_ops import gpu_bipartite_edge_swap
+        from spatialgpu.core.gpu_ops import bipartite_edge_swap_batch
 
         logger.info("  Generating 1000 permuted networks (GPU)...")
+        edges_l, perm_r = bipartite_edge_swap_batch(lr_mat, 1000, seed=123456, xp=cp)
         for _perm_i in range(1000):
-            lr_mat_gpu = cp.asarray(lr_mat.copy().astype(np.int32))
-            perm_mat = gpu_bipartite_edge_swap(lr_mat_gpu, seed=123456 + _perm_i)
-            perm_mat_cpu = cp.asnumpy(perm_mat)
-            li_arr, ri_arr = np.where(perm_mat_cpu == 1)
-            all_perm_l_indices.append(lig_gene_indices[li_arr])
-            all_perm_r_indices.append(rec_gene_indices[ri_arr])
+            all_perm_l_indices.append(lig_gene_indices[edges_l])
+            all_perm_r_indices.append(rec_gene_indices[perm_r[_perm_i]])
     else:
         logger.info("  Generating 1000 permuted networks...")
         for _perm_i in range(1000):
@@ -534,7 +531,15 @@ def cci_cell_type_pair(
 
     if content.eq("Both").sum() > 5:
         # Build comparison dataframe
-        network_score = lr_score_mat[1, :]  # Network_Score row
+        # Network_Score row, indexed by the spots it was computed on
+        network_score = (
+            pd.Series(
+                lr_score_mat[1, :],
+                index=cci.get(KEY_LR_NETWORK_SCORE_COLS, adata.obs_names),
+            )
+            .reindex(spot_names)
+            .values
+        )
         fg_df = pd.DataFrame(
             {
                 "group": content.values,

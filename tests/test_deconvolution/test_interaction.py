@@ -135,3 +135,124 @@ class TestIdentifyInterface:
     def test_missing_malignant_raises(self, mock_adata):
         with pytest.raises(ValueError, match="not found"):
             identify_interface(mock_adata, malignant="NonExistent")
+
+
+class TestCellTypePairAlignment:
+    def test_network_score_aligned_when_propmat_lacks_spots(self):
+        import anndata as ad
+
+        from spatialgpu.deconvolution.interaction import cci_cell_type_pair
+
+        n = 200
+        rng = np.random.default_rng(0)
+        spots = [f"s{i}" for i in range(n)]
+        adata = ad.AnnData(
+            X=np.zeros((n, 1)),
+            obs=pd.DataFrame(index=spots),
+            var=pd.DataFrame(index=["g"]),
+        )
+        base = rng.uniform(0, 0.4, n)
+        a = base + rng.uniform(0, 0.05, n)
+        b = base + rng.uniform(0, 0.05, n)
+        frac = np.vstack([a, b, 1 - a - b])
+        prop_mat = pd.DataFrame(frac, index=["A", "B", "C"], columns=spots)
+        prop_mat = prop_mat.iloc[:, 1:]  # deconvolution dropped one spot
+        score = pd.Series(rng.normal(1, 0.3, n), index=spots)
+        lr = np.vstack([score.values, score.values, np.full(n, 0.5)])
+        coloc = pd.DataFrame(
+            {
+                "cell_type_1": ["A"],
+                "cell_type_2": ["B"],
+                "fraction_rho": [0.3],
+                "fraction_pv": [0.01],
+            }
+        )
+        adata.uns["spacet"] = {
+            "deconvolution": {"propMat": prop_mat},
+            "CCI": {
+                "LRNetworkScore": lr,
+                "LRNetworkScore_columns": spots,
+                "LRNetworkScore_index": [
+                    "Raw_expr",
+                    "Network_Score",
+                    "Network_Score_pv",
+                ],
+                "colocalization": coloc,
+            },
+        }
+
+        cci_cell_type_pair(adata, ["A", "B"])
+
+        cci = adata.uns["spacet"]["CCI"]
+        groups = cci["interaction"]["groupMat"].loc["A_B"]
+        both = score[groups[groups == "Both"].index].values
+        single = score[groups[groups.isin(["A", "B"])].index].values
+        expected = float(f"{_cohens_d(both, single):.2g}")
+        got = cci["interaction"]["testRes"].loc["A_B", "groupCompare_cohen.d"]
+        assert got == expected
+
+
+class TestBatchedEdgeSwap:
+    """bipartite_edge_swap_batch runs all permutations at once (NumPy/CuPy)."""
+
+    @staticmethod
+    def _random_network(seed=0, n_l=20, n_r=25, n_edges=80):
+        rng = np.random.RandomState(seed)
+        mat = np.zeros((n_l, n_r), dtype=np.int32)
+        while mat.sum() < n_edges:
+            mat[rng.randint(n_l), rng.randint(n_r)] = 1
+        return mat
+
+    @staticmethod
+    def _to_mats(edges_l, perm_r, shape):
+        mats = np.zeros((perm_r.shape[0], *shape), dtype=np.int32)
+        for p in range(perm_r.shape[0]):
+            np.add.at(mats[p], (edges_l, perm_r[p]), 1)
+        return mats
+
+    def test_preserves_degrees_without_duplicate_edges(self):
+        from spatialgpu.core.gpu_ops import bipartite_edge_swap_batch
+
+        mat = self._random_network()
+        edges_l, perm_r = bipartite_edge_swap_batch(mat, n_perm=40, seed=1, xp=np)
+        assert perm_r.shape == (40, mat.sum())
+        mats = self._to_mats(edges_l, perm_r, mat.shape)
+        assert mats.max() == 1  # no duplicate edges
+        np.testing.assert_array_equal(mats.sum(axis=2), np.tile(mat.sum(1), (40, 1)))
+        np.testing.assert_array_equal(mats.sum(axis=1), np.tile(mat.sum(0), (40, 1)))
+
+    def test_rewires_like_sequential_swap(self):
+        from spatialgpu.core.gpu_ops import bipartite_edge_swap_batch
+
+        mat = self._random_network()
+        n_perm = 200
+        edges_l, perm_r = bipartite_edge_swap_batch(mat, n_perm=n_perm, seed=2, xp=np)
+        batch = self._to_mats(edges_l, perm_r, mat.shape)
+        rng = np.random.RandomState(3)
+        seq = np.array([_bipartite_edge_swap(mat.copy(), rng) for _ in range(n_perm)])
+
+        def kept(mats):  # fraction of original edges still present
+            return (mats * mat).sum(axis=(1, 2)) / mat.sum()
+
+        assert kept(batch).mean() < 0.6  # actually rewired
+        assert abs(kept(batch).mean() - kept(seq).mean()) < 0.05
+        # Per-cell edge frequencies agree between the two samplers
+        r = np.corrcoef(batch.mean(0).ravel(), seq.mean(0).ravel())[0, 1]
+        assert r > 0.9
+
+    def test_reproducible_with_seed(self):
+        from spatialgpu.core.gpu_ops import bipartite_edge_swap_batch
+
+        mat = self._random_network()
+        a = bipartite_edge_swap_batch(mat, n_perm=5, seed=7, xp=np)[1]
+        b = bipartite_edge_swap_batch(mat, n_perm=5, seed=7, xp=np)[1]
+        np.testing.assert_array_equal(a, b)
+
+    def test_single_edge_unchanged(self):
+        from spatialgpu.core.gpu_ops import bipartite_edge_swap_batch
+
+        mat = np.zeros((5, 5), dtype=np.int32)
+        mat[2, 3] = 1
+        edges_l, perm_r = bipartite_edge_swap_batch(mat, n_perm=3, seed=0, xp=np)
+        np.testing.assert_array_equal(edges_l, [2])
+        np.testing.assert_array_equal(perm_r, [[3], [3], [3]])

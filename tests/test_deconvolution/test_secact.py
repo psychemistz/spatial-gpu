@@ -6,6 +6,8 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+import warnings
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -223,6 +225,37 @@ class TestSignalingVelocity:
         )
         # Should not error, just produce empty arrows
         assert len(result["arrows"]) == 0
+
+
+def _drop_first_activity_spot(adata):
+    spa = adata.uns["spacet"]["SecAct_output"]["SecretedProteinActivity"]
+    for key in ("zscore", "pvalue"):
+        spa[key] = spa[key].iloc[:, 1:]
+
+
+class TestPartialActivitySpots:
+    """Activity covering a non-prefix subset of spots must align by name."""
+
+    def test_velocity_matches_subset_adata(self, mock_adata_secact):
+        _drop_first_activity_spot(mock_adata_secact)
+        subset = mock_adata_secact[1:].copy()
+        got = secact_signaling_velocity(
+            mock_adata_secact, gene="TGFB1", signal_mode="receiving"
+        )
+        expected = secact_signaling_velocity(
+            subset, gene="TGFB1", signal_mode="receiving"
+        )
+        assert len(expected["arrows"]) > 0
+        pd.testing.assert_frame_equal(
+            got["arrows"].reset_index(drop=True),
+            expected["arrows"].reset_index(drop=True),
+        )
+
+    def test_patterns_runs(self, mock_adata_secact):
+        _drop_first_activity_spot(mock_adata_secact)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            secact_signaling_patterns(mock_adata_secact, k=2, seed=42)
 
 
 class TestSpatialCCC:
