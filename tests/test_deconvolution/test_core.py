@@ -323,6 +323,19 @@ class TestExactQP:
         assert (x >= 0).all()
         assert (x.sum(1) >= lo - 1e-9).all() and (x.sum(1) <= hi + 1e-9).all()
 
+    def test_warns_when_not_converged(self):
+        """L3: unconverged problems are reported, not returned silently."""
+        import warnings
+
+        from spatialgpu.deconvolution.core import _qp_box_sum_ipm
+
+        Q, c, lo, hi = self._problems(20, 4, 0.5, seed=3)
+        with pytest.warns(RuntimeWarning, match="did not converge"):
+            _qp_box_sum_ipm(Q, c, lo, hi, xp=np, n_iter=2)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            _qp_box_sum_ipm(Q, c, lo, hi, xp=np)
+
     def test_auto_level2_never_worse_than_constr_optim(self):
         """Exact 'auto' reaches an objective <= R's constrOptim ('r_compat')."""
         rng = np.random.default_rng(0)

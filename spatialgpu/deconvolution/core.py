@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import warnings
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -51,6 +52,16 @@ LARGE_DATASET_THRESHOLD = 20000
 
 # Number of spots per chunk for large-dataset processing
 CHUNK_SIZE = 5000
+
+# Slack kept below the remaining (non-malignant / parent) fraction: the sum
+# of the solved fractions is at most theta_sum = remaining - THETA_SUM_SLACK
+# and at least remaining - PP_MIN_SLACK (as in R's SpaCET)
+THETA_SUM_SLACK = 1e-5
+PP_MIN_SLACK = 2e-5
+
+# Spots whose theta_sum is at most this are not solved: the fraction is split
+# evenly across the cell types (see _degenerate_props)
+DEGENERATE_THETA_SUM = 0.01
 
 
 # ---------------------------------------------------------------------------
@@ -859,14 +870,16 @@ def _run_level1_deconvolution(
 
     n_cell = ref_l1.shape[1]
     n_spot = mixture_l1.shape[1]
-    theta_sum = (1 - mal_prop_arr) - 1e-5
+    theta_sum = (1 - mal_prop_arr) - THETA_SUM_SLACK
 
     prop_l1 = _solve_constrained_batch(
         ref_l1,
         mixture_l1,
         n_cell,
         theta_sum,
-        pp_min_arr=(np.zeros(n_spot) if unidentifiable else (1 - mal_prop_arr - 2e-5)),
+        pp_min_arr=(
+            np.zeros(n_spot) if unidentifiable else (1 - mal_prop_arr - PP_MIN_SLACK)
+        ),
         pp_max_arr=1 - mal_prop_arr,
         n_jobs=n_jobs,
         solver=solver,
@@ -939,12 +952,12 @@ def _run_level2_sublineages(
         ref_l2 = ref_cpm[sig_idx_l2][:, ref_idx_l2]
 
         n_cell_l2 = ref_l2.shape[1]
-        theta_sum_l2 = prop_mat_l1.loc[cell_spe].values - 1e-5
+        theta_sum_l2 = prop_mat_l1.loc[cell_spe].values - THETA_SUM_SLACK
 
         if cell_spe == "Macrophage" and macrophage_other:
             pp_min_l2 = np.zeros(len(valid_spots))
         else:
-            pp_min_l2 = prop_mat_l1.loc[cell_spe].values - 2e-5
+            pp_min_l2 = prop_mat_l1.loc[cell_spe].values - PP_MIN_SLACK
 
         pp_max_l2 = prop_mat_l1.loc[cell_spe].values
 
@@ -1188,7 +1201,7 @@ def _solve_qp_exact(
 
     n_spots = B.shape[1]
     X = np.empty((n_cell, n_spots))
-    degenerate = theta_sum <= 0.01
+    degenerate = theta_sum <= DEGENERATE_THETA_SUM
     X[:, degenerate] = np.maximum(theta_sum[degenerate], 0) / n_cell
     todo = np.flatnonzero(~degenerate)
 
@@ -1212,6 +1225,11 @@ def _solve_qp_exact(
 
         X[:, idx] = (xp.asnumpy(x2) if xp is not np else x2).T
     return X
+
+
+def _degenerate_props(theta_sum: float, n_cell: int) -> np.ndarray:
+    """Even split of a (near-)zero theta_sum, used instead of solving."""
+    return np.full(n_cell, max(theta_sum, 0) / n_cell)
 
 
 def _qp_box_sum_ipm(Q, c, lo, hi, xp=np, n_iter=80, tol=1e-12):
@@ -1277,6 +1295,17 @@ def _qp_box_sum_ipm(Q, c, lo, hi, xp=np, n_iter=80, tol=1e-12):
         s = s + a * ds
         z = z + a * dz
 
+    # Same criterion as `done` above; one host sync after the loop
+    mu = (s * z).sum(axis=1) / m
+    done = (mu < tol) & (xp.abs(G(x) + s - h).max(axis=1) < 1e-10)
+    n_open = int((~done).sum())
+    if n_open:
+        warnings.warn(
+            f"_qp_box_sum_ipm: {n_open} of {n} problems did not converge in "
+            f"{n_iter} iterations",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return xp.maximum(x, 0.0)
 
 
@@ -1329,8 +1358,8 @@ def _solve_nnls(
 
     def solve_single(i: int) -> np.ndarray:
         ts = theta_sum[i]
-        if ts <= 0.01:
-            return np.full(n_cell, max(ts, 0) / n_cell)
+        if ts <= DEGENERATE_THETA_SUM:
+            return _degenerate_props(ts, n_cell)
 
         b = B[:, i]
         ppmax = float(pp_max_arr[i])
@@ -1376,8 +1405,8 @@ def _solve_nnls_gpu(
     results = []
     for i in range(n_spots):
         ts = theta_sum[i]
-        if ts <= 0.01:
-            results.append(np.full(n_cell, max(ts, 0) / n_cell))
+        if ts <= DEGENERATE_THETA_SUM:
+            results.append(_degenerate_props(ts, n_cell))
             continue
 
         b_gpu = B_gpu[:, i]
@@ -1428,8 +1457,8 @@ def _solve_constr_optim(
 
     def solve_single(i: int) -> np.ndarray:
         ts = theta_sum[i]
-        if ts <= 0.01:
-            return np.full(n_cell, max(ts, 0) / n_cell)
+        if ts <= DEGENERATE_THETA_SUM:
+            return _degenerate_props(ts, n_cell)
 
         b = B[:, i]
         ppmin = float(pp_min_arr[i])
@@ -1496,8 +1525,8 @@ def _solve_trust_constr(
 
     def solve_single(i: int) -> np.ndarray:
         ts = theta_sum[i]
-        if ts <= 0.01:
-            return np.full(n_cell, max(ts, 0) / n_cell)
+        if ts <= DEGENERATE_THETA_SUM:
+            return _degenerate_props(ts, n_cell)
 
         b = B[:, i]
         ppmin = float(pp_min_arr[i])
@@ -1588,8 +1617,8 @@ def _solve_trust_constr_gpu(
     results = []
     for i in range(n_spots):
         ts = theta_sum[i]
-        if ts <= 0.01:
-            results.append(np.full(n_cell, max(ts, 0) / n_cell))
+        if ts <= DEGENERATE_THETA_SUM:
+            results.append(_degenerate_props(ts, n_cell))
             continue
 
         b_gpu = B_gpu[:, i]
