@@ -472,3 +472,61 @@ class TestLargeDatasetPath:
             est = prop.loc[ct].reindex(truth.columns).values
             r = np.corrcoef(est, truth.loc[ct].values)[0, 1]
             assert r > (0.4 if ct == "Malignant" else 0.6), (ct, r)
+
+
+class TestSeqDepthFallbackWarning:
+    """N2: falling back to the sequencing-depth signature is reported.
+
+    With synthetic counts of equal depth, seed 2 has a clear CNA cluster that
+    fails only R's "more genes detected than average" rule, so Stage 1 falls
+    back to the top 5% of spots by detected genes (as R does); seed 0 passes.
+    """
+
+    @staticmethod
+    def _adata(seed, tmp_path):
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from _synthetic_visium import make_counts, make_truth, write_visium_dir
+
+        import spatialgpu.deconvolution as spacet
+
+        truth = make_truth(n_rows=16, n_cols=16, seed=seed)
+        d = write_visium_dir(make_counts(truth, seed=seed), tmp_path / "v")
+        return spacet.quality_control(spacet.create_spacet_object_10x(str(d)))
+
+    @staticmethod
+    def _fallback_warnings(record):
+        return [w for w in record if "sequencing-depth" in str(w.message)]
+
+    def test_warns_on_automatic_fallback(self, tmp_path):
+        import spatialgpu.deconvolution as spacet
+
+        with pytest.warns(UserWarning, match="sequencing-depth") as record:
+            spacet.deconvolution(self._adata(2, tmp_path), cancer_type="BRCA")
+        assert len(self._fallback_warnings(record)) == 1
+
+    def test_no_warning_when_a_signature_is_used(self, tmp_path):
+        import warnings
+
+        import spatialgpu.deconvolution as spacet
+
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            spacet.deconvolution(self._adata(0, tmp_path), cancer_type="BRCA")
+        assert not self._fallback_warnings(record)
+
+    def test_no_warning_when_depth_requested(self, tmp_path):
+        import warnings
+
+        import spatialgpu.deconvolution as spacet
+
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            spacet.deconvolution(
+                self._adata(2, tmp_path),
+                cancer_type="BRCA",
+                signature_type="seq_depth",
+            )
+        assert not self._fallback_warnings(record)

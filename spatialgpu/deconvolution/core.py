@@ -442,6 +442,7 @@ def _infer_mal_small(
     sig_ct_used = None
 
     if signature_type is None:
+        tried: list[str] = []
         for cna_expr, ct in signature_candidates(cancer_type):
             try:
                 _, sig = get_cancer_signature(ct, cna_expr)
@@ -461,6 +462,7 @@ def _infer_mal_small(
             cor_sig.index = spot_names
 
             stat_df = _compute_cluster_stats(cor_sig, clustering, seq_depth)
+            tried.append(f"{cna_expr}/{ct}: {_depth_only_failures(stat_df)}")
 
             if stat_df["clusterMal"].any():
                 logger.info(f"                  > Use {cna_expr} signature: {ct}.")
@@ -468,6 +470,18 @@ def _infer_mal_small(
                 sig_type_used = cna_expr
                 sig_ct_used = ct
                 break
+
+        if not mal_flag:
+            # As R, fall back to the top 5% of spots by detected genes, but say
+            # so: malignant fractions from this fallback can be badly wrong
+            warnings.warn(
+                "Stage 1 found no tumour cluster with any cancer signature "
+                f"({'; '.join(tried) or 'none available'}); falling back to "
+                "the sequencing-depth signature (top 5% of spots by detected "
+                "genes). Malignant fractions may be unreliable.",
+                UserWarning,
+                stacklevel=5,  # the caller of deconvolution()
+            )
 
     elif signature_type == "seq_depth":
         mal_flag = False
@@ -618,6 +632,21 @@ def _chunked_correlation(
         mal_prop[start:end] = cor_sig["cor_r"].values
 
     return mal_prop
+
+
+def _depth_only_failures(stat_df: pd.DataFrame) -> str:
+    """Clusters with a significant positive signature correlation but
+    below-average depth (the criterion a clear tumour cluster can still fail)."""
+    signal = (
+        (stat_df["mean"] > 0)
+        & (stat_df["wilcoxTestG0"] < 0.05)
+        & ~stat_df["clusterMal"]
+        & (stat_df["seq_depth_diff"] <= 0)
+    )
+    return (
+        f"{int(signal.sum())} cluster(s) correlated with it "
+        "(Wilcoxon p < 0.05) but below the mean depth"
+    )
 
 
 def _compute_cluster_stats(
