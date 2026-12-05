@@ -679,3 +679,43 @@ class TestVelocityUnchanged:
             velocity_adata(), "A", "TGFB1", "B", "cell_type", radius=120
         )
         assert len(r["arrows"]) > 0
+
+
+class TestSmallDefects:
+    """L4: stale CCC filter and mislabelled velocity plots."""
+
+    @staticmethod
+    def _ccc_adata():
+        adata = TestSignalingPatternsRecovered._planted_adata()[0]
+        x = adata.obs["coordinate_x_um"]
+        adata.obs["cell_type"] = np.where(x > np.median(x), "A", "B")
+        return adata
+
+    def test_ccc_filter_recomputed_for_new_radius(self):
+        adata = self._ccc_adata()
+        secact_spatial_ccc(adata, cell_type_col="cell_type", radius=200)
+        secact_spatial_ccc(adata, cell_type_col="cell_type", radius=600)
+        fresh = self._ccc_adata()
+        secact_spatial_ccc(fresh, cell_type_col="cell_type", radius=600)
+        out = adata.uns["spacet"]["SecAct_output"]
+        ref = fresh.uns["spacet"]["SecAct_output"]
+        pd.testing.assert_frame_equal(out["ccc_SP"], ref["ccc_SP"])
+        pd.testing.assert_frame_equal(
+            out["SecretedProteinCCC"], ref["SecretedProteinCCC"]
+        )
+
+    def test_velocity_plot_warns_on_mode_mismatch(self, mock_adata_secact):
+        secact_signaling_velocity(
+            mock_adata_secact, gene="TGFB1", signal_mode="sending"
+        )
+        with pytest.warns(UserWarning, match="computed with signal_mode='sending'"):
+            fig = visualize_secact_velocity(
+                mock_adata_secact, gene="TGFB1", signal_mode="receiving", dpi=50
+            )
+        plt.close(fig)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            fig = visualize_secact_velocity(
+                mock_adata_secact, gene="TGFB1", signal_mode="sending", dpi=50
+            )
+        plt.close(fig)

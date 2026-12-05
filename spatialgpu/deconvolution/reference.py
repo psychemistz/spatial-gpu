@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -68,19 +69,17 @@ def load_cancer_dictionary() -> dict[str, dict[str, pd.Series]]:
 
     for sig_type in ["CNA", "expr"]:
         for name in index.get(sig_type, []):
-            safe_name = name.replace(" ", "_").replace("-", "_")
-            # Handle any special characters in filename
-            import re
-
+            # File names replace special characters with "_"
             safe_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
-            fname = f"cancerDict_{sig_type}_{safe_name}.csv"
-            fpath = _DATA_DIR / fname
-            if fpath.exists():
-                df = pd.read_csv(fpath)
-                series = pd.Series(
-                    df["value"].values, index=df["gene"].values, name=name
+            fpath = _DATA_DIR / f"cancerDict_{sig_type}_{safe_name}.csv"
+            if not fpath.exists():
+                raise FileNotFoundError(
+                    f"Signature {sig_type}/{name} is listed in "
+                    f"cancerDictionary_index.json but {fpath.name} is missing."
                 )
-                result[sig_type][name] = series
+            df = pd.read_csv(fpath)
+            series = pd.Series(df["value"].values, index=df["gene"].values, name=name)
+            result[sig_type][name] = series
 
     return result
 

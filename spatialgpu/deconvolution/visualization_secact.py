@@ -10,6 +10,7 @@ Reference: Ru et al., Nature Communications 14, 568 (2023)
 from __future__ import annotations
 
 import logging
+import warnings
 from typing import TYPE_CHECKING
 
 import matplotlib.pyplot as plt
@@ -808,6 +809,15 @@ def visualize_secact_velocity(
 
     arrow_df = vel["arrows"]
     points_df = vel["points"]
+    if vel.get("signal_mode", signal_mode) != signal_mode:
+        # signal_mode here only labels the plot; the arrows are fixed
+        warnings.warn(
+            f"Velocity for '{gene}' was computed with "
+            f"signal_mode='{vel['signal_mode']}', not '{signal_mode}'; "
+            "re-run secact_signaling_velocity() to change it.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     if animated:
         return _velocity_animated(

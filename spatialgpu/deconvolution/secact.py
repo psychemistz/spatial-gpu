@@ -1087,11 +1087,9 @@ def secact_spatial_ccc(
         columns=common_spots,
     )
 
-    # Filter SPs by Spearman correlation (reuse if available)
-    if "ccc_SP" in secact_out and secact_out["ccc_SP"] is not None:
-        corr_df = secact_out["ccc_SP"]
-    else:
-        corr_df = _sp_correlation_filter(act_new, expr_new_aggr)
+    # Filter SPs by Spearman correlation. Always recomputed: a stored ccc_SP
+    # may come from another radius or another dataset state.
+    corr_df = _sp_correlation_filter(act_new, expr_new_aggr)
 
     keep_mask = ~corr_df["r"].isna() & (corr_df["r"] > 0.05) & (corr_df["padj"] < 0.01)
     corr_genes = corr_df.index[keep_mask].tolist()

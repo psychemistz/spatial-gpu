@@ -293,3 +293,29 @@ def test_rbf_triplets_chunking_does_not_change_weights():
     )
     assert full.nnz > 0
     assert (full != tiny).nnz == 0
+
+
+class _NoDeepcopy:
+    def __deepcopy__(self, memo):
+        raise AssertionError("uns was copied")
+
+
+def test_vst_normalize_copies_only_counts():
+    """L4: the VST fallback used to deep-copy the whole AnnData (incl. uns)."""
+    import anndata as ad
+    import scanpy as sc
+
+    from spatialgpu.deconvolution.spatial_correlation import _vst_normalize_python
+
+    rng = np.random.default_rng(0)
+    counts = rng.poisson(3, (30, 12)).astype(np.float32)
+    adata = ad.AnnData(X=counts)
+    ref = ad.AnnData(X=counts.copy())
+    sc.pp.normalize_total(ref, target_sum=1e4)
+    sc.pp.log1p(ref)
+    expected = np.asarray(ref.X, dtype=np.float64).T
+    expected[(expected > 0).sum(axis=1) < 5, :] = 0.0
+
+    adata.uns["big"] = _NoDeepcopy()
+    np.testing.assert_array_equal(_vst_normalize_python(adata), expected)
+    np.testing.assert_array_equal(adata.X, counts)  # input untouched

@@ -69,3 +69,25 @@ class TestExportToSpatialData:
         sdata = export_to_spatialdata(adata, image=image, masks=masks)
         assert sdata.images["image"].shape == (1, 8, 8)
         np.testing.assert_array_equal(np.asarray(sdata.labels["masks"]), masks)
+
+
+class TestWriteSpatialCsvDims:
+    """L4: coordinates with 1 or 4+ columns used to crash."""
+
+    @pytest.mark.parametrize(
+        "n_dims, cols",
+        [
+            (1, ["x"]),
+            (2, ["x", "y"]),
+            (3, ["x", "y", "z"]),
+            (4, [f"dim_{i}" for i in range(4)]),
+        ],
+    )
+    def test_any_number_of_dims(self, adata, tmp_path, n_dims, cols):
+        from spatialgpu.io import write_spatial_csv
+
+        adata.obsm["spatial"] = np.arange(4.0 * n_dims).reshape(4, n_dims)
+        write_spatial_csv(adata, tmp_path, prefix="s")
+        got = pd.read_csv(tmp_path / "s_coordinates.csv", index_col=0)
+        assert list(got.columns) == cols
+        np.testing.assert_array_equal(got.values, adata.obsm["spatial"])

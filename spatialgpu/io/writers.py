@@ -89,11 +89,15 @@ def write_spatial_csv(
 
     # Write coordinates
     if spatial_key in adata.obsm:
+        coords = np.asarray(adata.obsm[spatial_key])
+        n_dims = coords.shape[1]
         coords_df = pd.DataFrame(
-            adata.obsm[spatial_key],
+            coords,
             index=adata.obs_names,
             columns=(
-                ["x", "y"] if adata.obsm[spatial_key].shape[1] == 2 else ["x", "y", "z"]
+                ["x", "y", "z"][:n_dims]
+                if n_dims <= 3
+                else [f"dim_{i}" for i in range(n_dims)]
             ),
         )
         coords_df.to_csv(output_dir / f"{prefix}_coordinates.csv")

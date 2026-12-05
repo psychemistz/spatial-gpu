@@ -594,7 +594,8 @@ def _vst_normalize_python(adata: ad.AnnData) -> np.ndarray:
     """Python fallback VST normalization (approximation)."""
     import scanpy as sc
 
-    adata_norm = adata.copy()
+    # Only X is needed; adata.copy() would also deep-copy uns, obsm, layers
+    adata_norm = sc.AnnData(X=adata.X.copy())
     sc.pp.normalize_total(adata_norm, target_sum=1e4)
     sc.pp.log1p(adata_norm)
 
