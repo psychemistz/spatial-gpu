@@ -2,7 +2,14 @@
 
 Pass 1 · 2026-12-04 · base `main` 8a26c75 · branch `chore/techdebt-pass-1`
 
-**Status:** H1–H14 fixed (Pass 1a). H15 open (awaiting cellpose 4 API check). MEDIUM, LOW and DECISION items open.
+**Status (2026-12-04):**
+
+- HIGH: H1–H14 fixed and verified on CPU, and on an L40S for the GPU paths (job 55888309). H15 is open
+  until the cellpose 4 API has been confirmed.
+- MEDIUM FIX: 28 of 30 fixed. M3 and M7 are open; M17 still needs its GPU check; M18 and M26 are
+  partly done.
+- LOW and DECISION items are open.
+- New findings from Pass 1 are in section 7.
 
 This ledger combines a repository review (correctness) and a tech-debt scan. The scan follows the
 `techdebt` checklist: duplication, dead code, outdated patterns, smells, and missing best practice.
@@ -122,7 +129,7 @@ H2   deconvolution/extensions.py:740-745, 943-956    HIGH · FIX · fixed 0025f4
 ### 1b. CPU/GPU parity
 
 ```
-H3   deconvolution/spatial_correlation.py:533-539    HIGH · FIX · fixed 76bd35e (GPU check pending)   [verified]
+H3   deconvolution/spatial_correlation.py:533-539    HIGH · FIX · fixed 76bd35e  GPU-verified 55888309   [verified]
      Defect   The GPU cal_weights decides `d <= radius` from gpu_cdist's ||a||²+||b||²-2ab
               distances. io.py puts Visium spots on an exact grid, so about 36% of neighbour pairs
               sit exactly at radius=200 µm. Rounding then decides those pairs at random.
@@ -135,7 +142,7 @@ H3   deconvolution/spatial_correlation.py:533-539    HIGH · FIX · fixed 76bd35
      Verify   Add a Visium hex-grid case to TestGPUCalWeightsEquivalence (GPU job).
               Today nnz and entries differ.
 
-H4   deconvolution/secact.py:301-309                  HIGH · FIX · fixed 0b0ce17 (GPU check pending)   [verified]
+H4   deconvolution/secact.py:301-309                  HIGH · FIX · fixed 0b0ce17  GPU-verified 55888309   [verified]
      Defect   The GPU Spearman filter in secact_signaling_patterns gives constant rows r=0, p=1.
               The CPU gives NaN, and NaN is excluded from BH.
      Impact   A constant row is common: any protein whose z-scores are all negative becomes all
@@ -145,7 +152,7 @@ H4   deconvolution/secact.py:301-309                  HIGH · FIX · fixed 0b0ce
               _sp_correlation_filter(act, expr, xp); secact_spatial_ccc (1086-1106) repeats it.
      Verify   Call the helper with xp=numpy on constant rows: padj must equal scipy + BH.
 
-H6   graph/neighbors.py:398, 419-423                  HIGH · FIX · fixed c376f37 (GPU check pending)   [verified]
+H6   graph/neighbors.py:398, 419-423                  HIGH · FIX · fixed c376f37  GPU-verified 55888309   [verified]
      Defect   _radius_graph_gpu has the bug class fixed for kNN in PR #3. It computes float32
               distances by expansion on uncentred coordinates and excludes self-pairs with
               `dist > 0`. On CPU (472-475), coincident points stay in connectivities but are
@@ -157,7 +164,7 @@ H6   graph/neighbors.py:398, 419-423                  HIGH · FIX · fixed c376f
      Verify   GPU vs CPU radius graph at coordinates +1e4. A duplicate-coordinate case must have
               an empty diagonal and conn.nnz == dist.nnz.
 
-H10  graph/analysis.py:124, 172-187, 242              HIGH · FIX · fixed dbbbdc9 (GPU check pending)   [read]
+H10  graph/analysis.py:124, 172-187, 242              HIGH · FIX · fixed dbbbdc9  GPU-verified 55888309   [read]
      Defect   nhood_enrichment counts are float32, so they saturate at 2^24. The GPU kernel
               reads indptr/indices assuming CSR.
      Impact   Above about 16.7M edges for one cluster pair, the z-scores are silently wrong.
@@ -281,12 +288,14 @@ D-H3 tests/test_deconvolution/test_integration.py, test_core.py:174-208   HIGH �
 
 ```
 M1   deconvolution/core.py:1340-1345, 1455, 1562      [verified]
+     Status   fixed 4baf5d2
      Defect   n_jobs>1 is slower: the closures capture the whole B, and joblib pickles it for
               every batch. Measured 1.79 s with n_jobs=1 against 4.79 s with n_jobs=4.
      Action   Use a module-level worker over spot chunks. Output is identical.
      Verify   array_equal between n_jobs=1 and n_jobs=2.
 
 M2   tests/ (deconvolution)
+     Status   fixed 3a8e15b
      Defect   No tests cover deconvolution_malignant, the custom-scRNA path, the LIHC/CHOL merge,
               or the >20k-spot path (_infer_mal_large, chunked Stage 2). H1 and H2 both sit in
               this untested code.
@@ -298,17 +307,20 @@ M3   deconvolution/extensions.py:442-545
      Action   Reuse the helpers. Output is identical.
 
 M4   deconvolution/secact.py:1343-1356                 [verified]
+     Status   fixed 3456062
      Defect   secact_survival_data(cutoff="median") puts NaN samples in the "low" group.
      Action   Drop NaN first, as secact_coxph_regression does.
      Verify   A NaN sample is in neither group.
 
 M5   deconvolution/visualization.py:690-724
+     Status   fixed ddaa944
      Defect   visualize_distance_to_interface re-runs the permutation itself, with a different RNG
               and without resampling, so the plotted P does not match the stored pvalue.
      Action   Share one permutation helper with interaction.distance_to_interface.
      Verify   The P in the title equals the stored pvalue.
 
 M6   deconvolution/visualization_secact.py:910-925, 1103
+     Status   fixed 94ef002
      Defect   The arrow_color parameter is ignored (hard-coded "black").
      Action   Use the parameter. The default stays "black", so default plots are unchanged.
 
@@ -319,11 +331,13 @@ M7   deconvolution/secact.py:515-585, 782, 879
      Verify   Same arrows/points (allclose 1e-12), including duplicate gene names.
 
 M8   deconvolution/spatial_correlation.py:528-533
+     Status   fixed 936ebaa
      Defect   The GPU distance blocks are 5000 × n_spots dense, which is 24 GB or more at
               Visium HD scale.
      Action   Size the blocks from a memory budget, as done for the edge swap.
 
 M9   deconvolution/secact.py:464
+     Status   fixed 52ecd55
      Defect   secact_pattern_genes(n=0) silently returns the last pattern (index -1).
      Action   Raise unless 1 <= n <= k.
 ```
@@ -332,42 +346,50 @@ M9   deconvolution/secact.py:464
 
 ```
 M10  io/readers.py:298, 321, 397, 457                  [verified]
+     Status   fixed efcb522
      Defect   reindex silently gives cells that are missing from the metadata NaN coordinates
               (MERSCOPE, CSV, parquet). The MERSCOPE metadata file is picked with an arbitrary
               glob.
      Action   Raise on missing IDs, as read_xenium does.
 
 M11  io/readers.py:226, 240-247 (read_cosmx)
+     Status   fixed 01500ef
      Defect   Coordinates are read from exprMat, which has none. The index is synthetic, and
               background cell_ID==0 rows are kept.
      Action   Merge the metadata on (fov, cell_ID); index f"{fov}_{cell_ID}"; drop ID 0.
               (needs a synthetic fixture)
 
 M12  io/readers.py:55-62 (read_visium)
+     Status   fixed db170c0
      Defect   obsm[spatial_key] is never set when spatial_key != "spatial".
      Action   adata.obsm[spatial_key] = adata.obsm["spatial"].
 
 M13  graph/analysis.py:117,209,223; ripley.py:182,261,290; graph/utils.py:265;
+     Status   fixed be011cd
      core/gpu_ops.py:449; deconvolution/extensions.py:715,1316           [verified]
      Defect   np.random.seed / cp.random.seed reset the process-wide RNG as a side effect.
      Action   Use a local RandomState(seed). Output is bit-identical.
      Verify   Global RNG state is unchanged after the call, and output matches a golden file.
 
 M14  graph/analysis.py:537-539                         [verified]
+     Status   fixed cd23e81
      Defect   For n>1000, the betweenness centrality samples k=1000 without a seed, so results
               are not reproducible.
      Action   Pass a fixed seed.
 
 M15  graph/ripley.py:107-120, 185-198, 264-273         [verified]
+     Status   fixed 5a784d5
      Defect   An empty category crashes (zero-size min), and a single-cell category divides by 0.
      Action   Skip categories with fewer than 2 points, with a warning.
 
 M16  core/backend.py:134, 194
+     Status   fixed c123ea1
      Defect   The device_id setter re-detects the GPU, which switches the backend back to CUDA
               after set_backend("cpu").
      Action   Preserve _backend_type across the refresh.
 
 M17  core/array_utils.py:53-72, 190-200
+     Status   fixed 71f4d7f (GPU check pending)
      Defect   cupyx sparse matrices are not recognised by is_gpu_array or to_cpu. This is latent:
               no current caller passes one.
      Action   Check cupyx.scipy.sparse.issparse and return .get().
@@ -377,6 +399,7 @@ M17  core/array_utils.py:53-72, 190-200
 
 ```
 M18  segmentation/utils.py:80-117; evaluation.py:251-309; visualization/segmentation.py:148-156
+     Status   fixed 0368eee (partial: GPU IoU and overlay unchanged)
      Defect   Several loops are O(n_cells·H·W): one erosion per cell (compute_boundaries), an
               IoU matrix comparing full images for every pair, and three full-image np.where calls
               per cell in the overlay.
@@ -385,25 +408,30 @@ M18  segmentation/utils.py:80-117; evaluation.py:251-309; visualization/segmenta
               loops).
 
 M19  visualization/plotting.py:113,172,262,...; visualization/segmentation.py:175,...
+     Status   fixed e631ce0
      Defect   plt.savefig saves whichever figure is current, not ax.figure. The legend handles
               draw onto gca().
      Action   ax.figure.savefig(...); build the legend handles with Line2D.
 
 M20  visualization/plotting.py:94-116
+     Status   fixed 632fc41
      Defect   NaN categories get the last palette colour. More than 20 categories wrap around.
               A string palette indexes characters.
      Action   Grey for NaN, a larger palette, and resolve named colormaps.
 
 M21  segmentation/evaluation.py:28 vs 231-236
+     Status   fixed 64322c0
      Defect   SegmentationMetrics.iou is documented as "mean IoU" but is foreground IoU.
      Action   Correct the docstring. The numbers are unchanged.
 
 M22  benchmarks/runner.py:180,188, 212-288
+     Status   fixed b1a2889
      Defect   compare_backends leaves the global backend changed. Timing synchronises only the
               null stream.
      Action   try/finally to restore the backend; cp.cuda.Device().synchronize().
 
 M23  segmentation/core.py:448-451
+     Status   fixed 4b44494
      Defect   segment_cells(tile_size=...) drops `channels`.
      Action   Forward the argument. Output is unchanged when channels is None.
 ```
@@ -412,38 +440,45 @@ M23  segmentation/core.py:448-451
 
 ```
 M24  tests/ (GPU tests)
+     Status   fixed 4f24d7f
      Defect   All 47 GPU tests skip in CI and nothing tracked runs them. A broken CuPy install
               skips them silently.
      Action   Track scripts/slurm_test_gpu.sh. Add SPATIALGPU_REQUIRE_GPU=1 so that GPU skips
               fail instead.
 
 M25  tests/ (shared infrastructure)
+     Status   fixed 4f24d7f
      Defect   There is no conftest.py. Tests flip the global backend without try/finally,
               gpu_available() is copied 5 times, and the mock AnnData builders are copied 4 times.
      Action   A conftest with an autouse fixture that restores the backend, plus shared helpers.
 
 M26  tests/test_deconvolution/test_spatial_correlation.py:100-153; test_secact.py:174-180, 262-271
+     Status   fixed 69c0047, 96a215a (partial: CCC planted test still open)
      Defect   No test checks Moran's I against a known value. Two SecAct tests cannot fail
               except by raising.
      Action   A closed-form Moran's I on the 5x5 grid fixture, and a planted pattern / CCC pair.
 
 M27  tests/test_real_datasets.py:12-45
+     Status   fixed 2a50615
      Defect   The test downloads 10x data over the network at test time, has no marker, and
               writes ./data into the repo.
      Action   Add a `network` marker and deselect it in CI.
 
 M28  pyproject.toml:39-49; Dockerfile
+     Status   fixed be512d1
      Defect   Imports that are not declared as dependencies: statsmodels and matplotlib (at
               module level), lifelines, pycirclize, pyarrow, spatialdata. Because of this, the T7
               circle plot and survival analysis fail in the Docker image.
      Action   Declare them (base or extras); install the [secact] extra in the image.
 
 M29  CONTRIBUTING.md:20-23
+     Status   fixed 9cee40b
      Defect   It says to run `pre-commit install`, but there is no .pre-commit-config.yaml, so
               every commit is then blocked.
      Action   Add a minimal config (black + ruff) or drop the step.
 
 M30  scripts/slurm_tutorial_t4t5_gpu.sh, _t7_gpu.sh, slurm_gen_figs_gpu_t1_t4_t5.sh
+     Status   fixed bf256c3
      Defect   These request a GPU but never assert that the GPU backend is active. t7 runs
               pip install at job time.
      Action   Copy the is_gpu_active assert; check for the dependency instead of installing it.
@@ -600,3 +635,27 @@ M30  scripts/slurm_tutorial_t4t5_gpu.sh, _t7_gpu.sh, slurm_gen_figs_gpu_t1_t4_t5
 
 **Stopping rule** (from the FlashReg practice): after pass 1, run a diff-scoped re-scan. Stop when it
 finds no MEDIUM or HIGH FIX, at most 2 further passes.
+
+---
+
+## 7. New findings during Pass 1
+
+```
+N1   deconvolution/secact.py (neighbour aggregation in patterns/CCC)   MEDIUM · DECISION
+     Defect   The Spearman filter correlates activity with expr @ W, where W is the raw RBF
+              weights: a neighbour SUM, not a mean. On data with uneven density (scattered single
+              cells, tissue edges), the number of neighbours can dominate the signal. In the M26
+              test, a y-gradient was lost on randomly placed spots (aggregated r = 0.07, while the
+              raw expression had r = 0.88).
+     Question Does R's SecAct row-normalise the weights? Match R, or row-normalise (changes outputs)?
+
+N2   deconvolution/core.py (small-path malignant inference)   MEDIUM · investigate
+     Defect   On synthetic Visium with a small tumour region (seed 2, 16x16), the small-path
+              malignant fraction is anti-correlated with the truth (r = -0.14). With seed 0 it is
+              0.94. The likely cause is the malignant cluster choice when few spots are malignant.
+     Action   Reproduce on real data with a known tumour region before changing anything; the
+              synthetic tumour model is crude.
+
+N3   benchmarks/synthetic.py:60,149,267   LOW · FIX
+     Defect   np.random.seed(seed) resets the global stream (same class as M13); not in M13's list.
+```
