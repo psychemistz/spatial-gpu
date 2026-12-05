@@ -45,24 +45,13 @@ def get_spatial_coords(
     if spatial_key in adata.obsm:
         return np.array(adata.obsm[spatial_key])
 
-    # Try uns for Visium-style data
-    if "spatial" in adata.uns:
-        spatial_uns = adata.uns["spatial"]
-        if library_id is None and len(spatial_uns) == 1:
-            library_id = list(spatial_uns.keys())[0]
-
-        if library_id and library_id in spatial_uns:
-            if "metadata" in spatial_uns[library_id]:
-                # Visium format
-                pass
-
     # Check for X_spatial
     if "X_spatial" in adata.obsm:
         return np.array(adata.obsm["X_spatial"])
 
     raise KeyError(
         f"Spatial coordinates not found. Tried: "
-        f"adata.obsm['{spatial_key}'], adata.obsm['X_spatial'], adata.uns['spatial']"
+        f"adata.obsm['{spatial_key}'], adata.obsm['X_spatial']"
     )
 
 

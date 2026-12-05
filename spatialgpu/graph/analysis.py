@@ -110,11 +110,9 @@ def _nhood_enrichment_gpu(
     show_progress: bool,
 ) -> tuple[NDArray, NDArray]:
     """GPU implementation of neighborhood enrichment."""
-    from spatialgpu.core.array_utils import to_cpu, to_gpu
-    from spatialgpu.core.backend import get_backend
-
-    get_backend()
     import cupy as cp
+
+    from spatialgpu.core.array_utils import to_cpu, to_gpu
 
     # Local generator: a seed must not reset CuPy's process-wide stream
     rng = cp.random.RandomState(seed) if seed is not None else cp.random
@@ -499,10 +497,6 @@ def centrality_scores(
     Otherwise stores in `adata.uns[f'{cluster_key}_centrality_scores']`.
     """
     import networkx as nx
-
-    from spatialgpu.core.backend import get_backend
-
-    get_backend()
 
     adj = adata.obsp[connectivity_key]
 

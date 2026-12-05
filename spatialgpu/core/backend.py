@@ -20,8 +20,6 @@ class BackendType(Enum):
 
     CPU = auto()
     CUDA = auto()
-    # Future: ROCm support
-    # ROCM = auto()
 
 
 @dataclass

@@ -79,15 +79,12 @@ def spatial_neighbors(
     >>> adata.obsp["spatial_connectivities"]
     <sparse matrix of shape (n_cells, n_cells)>
     """
-    from spatialgpu.core.backend import get_backend
     from spatialgpu.graph.utils import get_spatial_coords
 
     if copy:
         adata = adata.copy()
 
     coords = get_spatial_coords(adata, spatial_key=spatial_key)
-
-    get_backend()
 
     # Build graph based on method
     if radius is not None:

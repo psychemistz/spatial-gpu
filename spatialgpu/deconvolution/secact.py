@@ -365,11 +365,8 @@ def secact_signaling_patterns(
 
     # Use sparse matmul to avoid dense n×n weight matrix
     if sparse.issparse(weights):
-        expr_new_aggr = (
-            (expr_new.values @ weights).A
-            if sparse.issparse(expr_new.values @ weights)
-            else expr_new.values @ weights
-        )
+        # dense @ sparse is a dense ndarray
+        expr_new_aggr = np.asarray(expr_new.values @ weights)
     else:
         expr_new_aggr = expr_new.values @ np.asarray(weights)
 
@@ -447,7 +444,6 @@ def secact_signaling_patterns(
             # Select optimal k by silhouette coefficient
             best_k = k[0]
             best_sil = -1.0
-            sil_scores = []
             for ki in k:
                 model = NMF(n_components=ki, random_state=seed, max_iter=500)
                 W = model.fit_transform(act_nneg)
@@ -456,7 +452,6 @@ def secact_signaling_patterns(
                     sil = silhouette_score(act_nneg, labels)
                 else:
                     sil = 0.0
-                sil_scores.append(sil)
                 if sil > best_sil:
                     best_sil = sil
                     best_k = ki
@@ -580,7 +575,7 @@ def _build_weighted_matrix(
     if gene not in expr_new.index or gene not in act_new.index:
         return sparse.csr_matrix((n_spots, n_spots))
 
-    w = sparse.csr_matrix(weights[:n_spots, :n_spots])
+    w = sparse.csr_matrix(weights)
     rows = np.repeat(np.arange(n_spots), np.diff(w.indptr))
     expr_gene = expr_new.loc[gene].values
     act_gene = act_new.loc[gene].values

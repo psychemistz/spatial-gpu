@@ -86,7 +86,6 @@ def ripley(
     backend = get_backend()
 
     coords = get_spatial_coords(adata, spatial_key=spatial_key)
-    coords.shape[0]
 
     # Compute bounding box
     mins = coords.min(axis=0)
@@ -220,9 +219,8 @@ def _compute_ripley_gpu(
 
     K = to_cpu(K)
 
-    # Compute L function if requested
-    if mode in ("L", "K"):
-        L = np.sqrt(K / np.pi) - radii
+    # L function (the observed value when mode == "L")
+    L = np.sqrt(K / np.pi) - radii
 
     # Simulation envelope
     sim_stats = []
@@ -293,9 +291,8 @@ def _compute_ripley_cpu(
         count = np.sum((dists <= r) & (dists > 0))
         K[i] = (area / (n_points * (n_points - 1))) * count
 
-    # Compute L function if requested
-    if mode in ("L", "K"):
-        L = np.sqrt(K / np.pi) - radii
+    # L function (the observed value when mode == "L")
+    L = np.sqrt(K / np.pi) - radii
 
     # Simulation envelope
     sim_stats = []

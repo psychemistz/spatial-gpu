@@ -725,9 +725,7 @@ def _remove_nan_spots(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Drop spots whose first gene is NaN, return filtered matrix and names."""
     nan_mask = ~np.isnan(ST_cpm[0, :])
-    return ST_cpm[:, nan_mask], (
-        spot_names[nan_mask] if isinstance(spot_names, np.ndarray) else spot_names
-    )
+    return ST_cpm[:, nan_mask], np.asarray(spot_names)[nan_mask]
 
 
 def _subtract_malignant_contribution(

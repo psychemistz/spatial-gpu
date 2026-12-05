@@ -226,10 +226,7 @@ def create_spacet_object(
     if isinstance(counts, pd.DataFrame):
         gene_names = np.array(counts.index)
         spot_names_counts = np.array(counts.columns)
-        if sparse.issparse(counts.values):
-            counts_mat = counts.values
-        else:
-            counts_mat = sparse.csc_matrix(counts.values, dtype=np.float64)
+        counts_mat = sparse.csc_matrix(counts.values, dtype=np.float64)
     elif sparse.issparse(counts):
         gene_names = None
         spot_names_counts = None

@@ -1259,10 +1259,7 @@ def _validate_sc_inputs(
         raise ValueError("sc_annotation must have a 'cellType' column.")
 
     # Check dimensions
-    if isinstance(sc_counts, pd.DataFrame):
-        n_cells_counts = sc_counts.shape[1]
-    else:
-        n_cells_counts = sc_counts.shape[1]
+    n_cells_counts = sc_counts.shape[1]
 
     n_cells_anno = len(sc_annotation)
 

@@ -139,10 +139,7 @@ class CellposeModel(BaseSegmentationModel):
 
         # Handle channel specification
         if channels is None:
-            if image.ndim == 2:
-                channels = [0, 0]  # Grayscale
-            else:
-                channels = [0, 0]  # Use first channel
+            channels = [0, 0]  # Grayscale, or the first channel
 
         # Run Cellpose
         masks, flows, styles, diams = model.eval(
