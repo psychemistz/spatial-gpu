@@ -28,6 +28,7 @@ from spatialgpu.deconvolution._keys import (
     KEY_INTERACTION,
     KEY_INTERFACE,
     KEY_LR_NETWORK_SCORE,
+    KEY_LR_NETWORK_SCORE_COLS,
     KEY_LR_NETWORK_SCORE_IDX,
     KEY_PATTERN,
     KEY_PROPMAT,
@@ -497,8 +498,10 @@ def visualize_cell_type_pair(
     cd1 = test_res.loc[pair_key, "groupCompare_cohen.d"]
     pv2 = test_res.loc[pair_key, "groupCompare_pv"]
 
-    # Group assignments
+    # Group assignments, in propMat column order (matches the fractions).
+    # Panel 1 needs them in obs order to pair with coordinates.
     groups = group_mat.loc[pair_key, prop_mat.columns].values
+    groups_obs = group_mat.loc[pair_key].reindex(adata.obs_names).values
 
     fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=figsize)
 
@@ -510,7 +513,7 @@ def visualize_cell_type_pair(
         "Other": "grey",
     }
     for group_name, color in group_colors.items():
-        mask = groups == group_name
+        mask = groups_obs == group_name
         if mask.any():
             ax1.scatter(
                 coords[mask, 0],
@@ -565,7 +568,14 @@ def visualize_cell_type_pair(
     # --- Panel 3: Boxplot (Both vs Single) ---
     lr_score = cci.get(KEY_LR_NETWORK_SCORE)
     if lr_score is not None:
-        lr_vals = lr_score[1, :].astype(float).copy()
+        # Scores are stored in the order of the spots they were computed on;
+        # align them to the propMat columns that `groups` follows.
+        lr_spots = cci.get(KEY_LR_NETWORK_SCORE_COLS, list(adata.obs_names))
+        lr_vals = (
+            pd.Series(lr_score[1, :].astype(float), index=lr_spots)
+            .reindex(prop_mat.columns)
+            .to_numpy()
+        )
         lr_vals = np.clip(lr_vals, None, 2.0)
 
         both_mask = groups == "Both"
@@ -666,62 +676,21 @@ def visualize_distance_to_interface(
         raise ValueError("Run cci_cell_type_pair() first.")
 
     ct_pair = sorted(cell_type_pair)
-    pair_key = f"{ct_pair[0]}_{ct_pair[1]}"
 
     # Draw histogram regardless of significance
 
-    # Get interface spots
-    if isinstance(interface, pd.DataFrame):
-        interface_row = interface.iloc[0]
-    else:
-        interface_row = interface
-    spot_border = [s for s in interface.columns if str(interface_row[s]) == "Interface"]
-    spot_stroma = [s for s in interface.columns if str(interface_row[s]) == "Stroma"]
+    # Same computation as distance_to_interface (spots, distances, seeded
+    # permutations), so the plotted P equals the stored one
+    from spatialgpu.deconvolution.interaction import _interface_distance_test
 
-    # Get group assignments
-    group_row = group_mat.loc[pair_key]
-    spot_both = [
-        s for s in group_row.index if str(group_row[s]) == "Both" and s in spot_stroma
-    ]
-    spot_single = [
-        s for s in group_row.index if str(group_row[s]) in ct_pair and s in spot_stroma
-    ]
-
-    def _spot_distance(s1: str, s2: str) -> float:
-        xy1 = [float(x) for x in s1.split("x")]
-        xy2 = [float(x) for x in s2.split("x")]
-        return np.sqrt((xy1[0] - xy2[0]) ** 2 + (xy1[1] - xy2[1]) ** 2)
-
-    def _min_distance_to_border(spot: str) -> float:
-        if spot_border:
-            return min(_spot_distance(spot, b) for b in spot_border)
-        return np.inf
-
-    # Observed distance
-    if not spot_both:
-        raise ValueError("No 'Both' spots found in stroma region.")
-
-    d_both = [_min_distance_to_border(s) for s in spot_both]
-    d0 = np.mean(d_both)
-
-    # Permutation distribution
-    d_single_all = {s: _min_distance_to_border(s) for s in spot_single}
-    d_vals = np.array(list(d_single_all.values()))
-
-    d_perm = np.zeros(n_permutation)
-    for i in range(n_permutation):
-        rng_i = np.random.default_rng(i + 1)
-        if len(d_vals) >= len(spot_both):
-            sampled = rng_i.choice(
-                d_vals,
-                size=len(spot_both),
-                replace=False,
-            )
-        else:
-            sampled = d_vals
-        d_perm[i] = np.mean(sampled)
-
-    pv = (np.sum(d_perm <= d0) + 1) / (n_permutation + 1)
+    result = _interface_distance_test(adata, ct_pair, n_permutation)
+    if result is None:
+        raise ValueError(
+            "No 'Both', border or single-type spots in the stroma for this pair."
+        )
+    d0 = result["d_observed"]
+    d_perm = result["d_permuted"]
+    pv = result["pvalue"]
 
     # Plot
     fig, ax = plt.subplots(figsize=figsize)
@@ -828,7 +797,7 @@ def _prepare_data(
             (adata, spatial_features, spacet),
         ),
         "LRNetworkScore": (_prepare_lr_network_score, (spatial_features, spacet)),
-        "Interface": (_prepare_interface, (spatial_features, spacet)),
+        "Interface": (_prepare_interface, (adata, spatial_features, spacet)),
         "GeneSetScore": (_prepare_gene_set_score, (spatial_features, spacet)),
         "SecretedProteinActivity": (
             _prepare_secreted_protein_activity,
@@ -1035,6 +1004,7 @@ def _prepare_lr_network_score(
 
 
 def _prepare_interface(
+    adata: ad.AnnData,
     spatial_features: list[str] | None,
     spacet: dict,
 ) -> tuple[dict[str, np.ndarray], str, bool]:
@@ -1046,6 +1016,7 @@ def _prepare_interface(
     if spatial_features is None:
         spatial_features = list(interface_df.index)
 
+    interface_df = _align_to_spots(interface_df, adata)
     mat = {}
     for feat in spatial_features:
         if feat in interface_df.index:

@@ -1,0 +1,12 @@
+# Same checks as the CI lint job. Install with: pre-commit install
+repos:
+  - repo: https://github.com/psf/black-pre-commit-mirror
+    rev: 26.10.1
+    hooks:
+      - id: black
+        files: ^(spatialgpu|tests)/
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.16.1
+    hooks:
+      - id: ruff-check
+        files: ^(spatialgpu|tests)/

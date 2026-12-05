@@ -7,18 +7,7 @@ output against CPU backend to verify numerical equivalence.
 import numpy as np
 import pytest
 
-
-def gpu_available():
-    try:
-        import cupy as cp
-
-        cp.cuda.runtime.getDeviceCount()
-        return True
-    except Exception:
-        return False
-
-
-skipno_gpu = pytest.mark.skipif(not gpu_available(), reason="No GPU available")
+from tests._gpu import gpu_available, skipno_gpu  # noqa: F401
 
 
 @skipno_gpu
@@ -146,3 +135,31 @@ class TestGPUCalWeightsEquivalence:
         assert W_cpu.nnz > 0
         assert W_gpu.nnz == W_cpu.nnz
         assert abs(W_gpu - W_cpu).max() < 1e-8
+
+    def test_cal_weights_matches_cpu_on_visium_grid(self):
+        """H3: exact-grid ties at d == radius must be decided like the CPU."""
+        import anndata as ad
+        import pandas as pd
+
+        import spatialgpu as sp
+        from spatialgpu.deconvolution.spatial_correlation import cal_weights
+
+        rows, cols = np.meshgrid(np.arange(40), np.arange(80), indexing="ij")
+        keep = (rows % 2) == (cols % 2)
+        obs = pd.DataFrame(
+            {
+                "coordinate_x_um": cols[keep] * 0.5 * 100.0,
+                "coordinate_y_um": rows[keep] * 0.5 * np.sqrt(3) * 100.0,
+            },
+            index=[f"s{i}" for i in range(int(keep.sum()))],
+        )
+        adata = ad.AnnData(X=np.zeros((len(obs), 1)), obs=obs)
+        try:
+            sp.set_backend("cpu")
+            W_cpu = cal_weights(adata).tocsr()
+            sp.set_backend("gpu")
+            W_gpu = cal_weights(adata).tocsr()
+        finally:
+            sp.set_backend("auto")
+        assert W_gpu.nnz == W_cpu.nnz
+        assert abs(W_gpu - W_cpu).max() < 1e-12

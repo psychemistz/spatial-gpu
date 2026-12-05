@@ -132,7 +132,7 @@ def benchmark(
             backend.clear_memory()
             import cupy as cp
 
-            cp.cuda.Stream.null.synchronize()
+            cp.cuda.Device().synchronize()  # all streams, not just the default
 
         start = time.perf_counter()
         _ = func(*args, **kwargs)
@@ -140,7 +140,7 @@ def benchmark(
         if backend.is_gpu_active:
             import cupy as cp
 
-            cp.cuda.Stream.null.synchronize()
+            cp.cuda.Device().synchronize()  # all streams, not just the default
 
         end = time.perf_counter()
         times.append(end - start)
@@ -209,23 +209,13 @@ def compare_backends(
         name = func.__name__
 
     results = {}
+    # Restore the caller's backend afterwards, also when func raises
+    was_gpu = get_backend().is_gpu_active
+    try:
 
-    # CPU benchmark
-    set_backend("cpu")
-    results["cpu"] = benchmark(
-        func,
-        *args,
-        n_runs=n_runs,
-        warmup=warmup,
-        name=name,
-        **kwargs,
-    )
-
-    # GPU benchmark (if available)
-    backend = get_backend()
-    if backend.is_gpu_available:
-        set_backend("gpu")
-        results["gpu"] = benchmark(
+        # CPU benchmark
+        set_backend("cpu")
+        results["cpu"] = benchmark(
             func,
             *args,
             n_runs=n_runs,
@@ -234,11 +224,27 @@ def compare_backends(
             **kwargs,
         )
 
-        # Calculate speedup
-        results["speedup"] = results["cpu"].mean_time / results["gpu"].mean_time
-        results["gpu"].metadata["speedup_vs"] = {"cpu": results["speedup"]}
-    else:
-        results["speedup"] = 1.0
+        # GPU benchmark (if available)
+        backend = get_backend()
+        if backend.is_gpu_available:
+            set_backend("gpu")
+            results["gpu"] = benchmark(
+                func,
+                *args,
+                n_runs=n_runs,
+                warmup=warmup,
+                name=name,
+                **kwargs,
+            )
+
+            # Calculate speedup
+            results["speedup"] = results["cpu"].mean_time / results["gpu"].mean_time
+            results["gpu"].metadata["speedup_vs"] = {"cpu": results["speedup"]}
+        else:
+            results["speedup"] = 1.0
+
+    finally:
+        set_backend("gpu" if was_gpu else "cpu")
 
     return results
 
@@ -290,87 +296,35 @@ def benchmark_suite(
         adata.obs["cluster"] = np.random.randint(0, 10, size=adata.n_obs).astype(str)
         adata.obs["cluster"] = adata.obs["cluster"].astype("category")
 
+    run = compare_backends if compare else benchmark
+
     if "neighbors" in operations:
-        if compare:
-            results["neighbors"] = compare_backends(
-                sp.graph.spatial_neighbors,
-                adata,
-                n_neighbors=6,
-                n_runs=n_runs,
-                name="spatial_neighbors",
-            )
-        else:
-            results["neighbors"] = benchmark(
-                sp.graph.spatial_neighbors,
-                adata,
-                n_neighbors=6,
-                n_runs=n_runs,
-                name="spatial_neighbors",
-            )
+        results["neighbors"] = run(
+            sp.graph.spatial_neighbors,
+            adata,
+            n_neighbors=6,
+            n_runs=n_runs,
+            name="spatial_neighbors",
+        )
 
     # Ensure spatial graph exists for remaining operations
     if "spatial_connectivities" not in adata.obsp:
         sp.graph.spatial_neighbors(adata, n_neighbors=6)
 
-    if "nhood_enrichment" in operations:
-        if compare:
-            results["nhood_enrichment"] = compare_backends(
-                sp.graph.nhood_enrichment,
-                adata,
-                cluster_key="cluster",
-                n_perms=100,
-                n_runs=n_runs,
-                name="nhood_enrichment",
-            )
-        else:
-            results["nhood_enrichment"] = benchmark(
-                sp.graph.nhood_enrichment,
-                adata,
-                cluster_key="cluster",
-                n_perms=100,
-                n_runs=n_runs,
-                name="nhood_enrichment",
-            )
-
-    if "co_occurrence" in operations:
-        if compare:
-            results["co_occurrence"] = compare_backends(
-                sp.graph.co_occurrence,
-                adata,
-                cluster_key="cluster",
-                n_splits=20,
-                n_runs=n_runs,
-                name="co_occurrence",
-            )
-        else:
-            results["co_occurrence"] = benchmark(
-                sp.graph.co_occurrence,
-                adata,
-                cluster_key="cluster",
-                n_splits=20,
-                n_runs=n_runs,
-                name="co_occurrence",
-            )
-
-    if "ripley" in operations:
-        if compare:
-            results["ripley"] = compare_backends(
-                sp.graph.ripley,
-                adata,
-                mode="L",
-                n_simulations=50,
-                n_runs=n_runs,
-                name="ripley",
-            )
-        else:
-            results["ripley"] = benchmark(
-                sp.graph.ripley,
-                adata,
-                mode="L",
-                n_simulations=50,
-                n_runs=n_runs,
-                name="ripley",
-            )
+    graph_ops = {
+        "nhood_enrichment": (
+            sp.graph.nhood_enrichment,
+            {"cluster_key": "cluster", "n_perms": 100},
+        ),
+        "co_occurrence": (
+            sp.graph.co_occurrence,
+            {"cluster_key": "cluster", "n_splits": 20},
+        ),
+        "ripley": (sp.graph.ripley, {"mode": "L", "n_simulations": 50}),
+    }
+    for op, (func, kwargs) in graph_ops.items():
+        if op in operations:
+            results[op] = run(func, adata, **kwargs, n_runs=n_runs, name=op)
 
     return results
 

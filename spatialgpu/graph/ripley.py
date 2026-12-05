@@ -6,6 +6,7 @@ Implements K, L, F, and G functions for spatial point pattern analysis.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal
 
@@ -85,7 +86,6 @@ def ripley(
     backend = get_backend()
 
     coords = get_spatial_coords(adata, spatial_key=spatial_key)
-    coords.shape[0]
 
     # Compute bounding box
     mins = coords.min(axis=0)
@@ -104,9 +104,22 @@ def ripley(
         categories, cluster_idx = get_cluster_codes(adata, cluster_key)
 
         results = {}
+        too_small = []
         for cat_idx, cat in enumerate(categories):
             mask = cluster_idx == cat_idx
             cat_coords = coords[mask]
+            if len(cat_coords) < 2:
+                # K needs pairs: 0 points crash the bounding box, 1 point
+                # divides by n(n-1) = 0. Report NaN for this category.
+                too_small.append(cat)
+                nan = np.full(len(radii), np.nan)
+                results[cat] = {
+                    "observed": nan,
+                    "simulated_mean": nan.copy(),
+                    "simulated_lo": nan.copy(),
+                    "simulated_hi": nan.copy(),
+                }
+                continue
             cat_results = _compute_ripley(
                 cat_coords,
                 radii,
@@ -118,6 +131,13 @@ def ripley(
                 show_progress,
             )
             results[cat] = cat_results
+        if too_small:
+            warnings.warn(
+                f"Ripley's statistic needs at least 2 cells per category; "
+                f"categories with fewer than 2 get NaN: {too_small}",
+                UserWarning,
+                stacklevel=2,
+            )
     else:
         results = _compute_ripley(
             coords,
@@ -179,8 +199,8 @@ def _compute_ripley_gpu(
 
     from spatialgpu.core.array_utils import to_cpu, to_gpu
 
-    if seed is not None:
-        cp.random.seed(seed)
+    # Local generator: a seed must not reset CuPy's process-wide stream
+    rng = cp.random.RandomState(seed) if seed is not None else cp.random
 
     n_points = coords.shape[0]
     coords_gpu = to_gpu(coords.astype(np.float32))
@@ -191,17 +211,10 @@ def _compute_ripley_gpu(
     dists = cp.sqrt(cp.sum(diff**2, axis=2))
 
     # Compute K function
-    K = cp.zeros(len(radii), dtype=cp.float32)
-    for i, r in enumerate(radii_gpu):
-        # Count pairs within radius (excluding self)
-        count = cp.sum((dists <= r) & (dists > 0))
-        K[i] = (area / (n_points * (n_points - 1))) * count
+    K = to_cpu(_k_function(dists, radii_gpu, area, n_points, cp))
 
-    K = to_cpu(K)
-
-    # Compute L function if requested
-    if mode in ("L", "K"):
-        L = np.sqrt(K / np.pi) - radii
+    # L function (the observed value when mode == "L")
+    L = np.sqrt(K / np.pi) - radii
 
     # Simulation envelope
     sim_stats = []
@@ -214,7 +227,7 @@ def _compute_ripley_gpu(
 
     for _ in iterator:
         # Generate random points in bounding box
-        rand_coords = cp.random.uniform(
+        rand_coords = rng.uniform(
             to_gpu(mins), to_gpu(maxs), size=(n_points, coords.shape[1])
         )
 
@@ -222,10 +235,7 @@ def _compute_ripley_gpu(
         rand_diff = rand_coords[:, None, :] - rand_coords[None, :, :]
         rand_dists = cp.sqrt(cp.sum(rand_diff**2, axis=2))
 
-        K_sim = cp.zeros(len(radii), dtype=cp.float32)
-        for i, r in enumerate(radii_gpu):
-            count = cp.sum((rand_dists <= r) & (rand_dists > 0))
-            K_sim[i] = (area / (n_points * (n_points - 1))) * count
+        K_sim = _k_function(rand_dists, radii_gpu, area, n_points, cp)
 
         if mode == "L":
             sim_stat = cp.sqrt(K_sim / np.pi) - radii_gpu
@@ -246,6 +256,16 @@ def _compute_ripley_gpu(
     return result
 
 
+def _k_function(dists, radii, area: float, n_points: int, xp):
+    """Ripley's K at each radius from a pairwise distance matrix (np or cp)."""
+    K = xp.zeros(len(radii), dtype=xp.float32)
+    for i, r in enumerate(radii):
+        # Count pairs within radius (excluding self)
+        count = xp.sum((dists <= r) & (dists > 0))
+        K[i] = (area / (n_points * (n_points - 1))) * count
+    return K
+
+
 def _compute_ripley_cpu(
     coords: NDArray,
     radii: NDArray,
@@ -258,8 +278,8 @@ def _compute_ripley_cpu(
     """CPU implementation of Ripley statistics."""
     from scipy.spatial.distance import pdist, squareform
 
-    if seed is not None:
-        np.random.seed(seed)
+    # Local generator: a seed must not reset NumPy's process-wide stream
+    rng = np.random.RandomState(seed) if seed is not None else np.random
 
     n_points = coords.shape[0]
 
@@ -267,14 +287,10 @@ def _compute_ripley_cpu(
     dists = squareform(pdist(coords))
 
     # Compute K function
-    K = np.zeros(len(radii), dtype=np.float32)
-    for i, r in enumerate(radii):
-        count = np.sum((dists <= r) & (dists > 0))
-        K[i] = (area / (n_points * (n_points - 1))) * count
+    K = _k_function(dists, radii, area, n_points, np)
 
-    # Compute L function if requested
-    if mode in ("L", "K"):
-        L = np.sqrt(K / np.pi) - radii
+    # L function (the observed value when mode == "L")
+    L = np.sqrt(K / np.pi) - radii
 
     # Simulation envelope
     sim_stats = []
@@ -287,13 +303,10 @@ def _compute_ripley_cpu(
 
     for _ in iterator:
         # Generate random points
-        rand_coords = np.random.uniform(mins, maxs, size=(n_points, coords.shape[1]))
+        rand_coords = rng.uniform(mins, maxs, size=(n_points, coords.shape[1]))
         rand_dists = squareform(pdist(rand_coords))
 
-        K_sim = np.zeros(len(radii), dtype=np.float32)
-        for i, r in enumerate(radii):
-            count = np.sum((rand_dists <= r) & (rand_dists > 0))
-            K_sim[i] = (area / (n_points * (n_points - 1))) * count
+        K_sim = _k_function(rand_dists, radii, area, n_points, np)
 
         if mode == "L":
             sim_stat = np.sqrt(K_sim / np.pi) - radii

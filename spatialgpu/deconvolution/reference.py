@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -68,19 +69,17 @@ def load_cancer_dictionary() -> dict[str, dict[str, pd.Series]]:
 
     for sig_type in ["CNA", "expr"]:
         for name in index.get(sig_type, []):
-            safe_name = name.replace(" ", "_").replace("-", "_")
-            # Handle any special characters in filename
-            import re
-
+            # File names replace special characters with "_"
             safe_name = re.sub(r"[^a-zA-Z0-9_]", "_", name)
-            fname = f"cancerDict_{sig_type}_{safe_name}.csv"
-            fpath = _DATA_DIR / fname
-            if fpath.exists():
-                df = pd.read_csv(fpath)
-                series = pd.Series(
-                    df["value"].values, index=df["gene"].values, name=name
+            fpath = _DATA_DIR / f"cancerDict_{sig_type}_{safe_name}.csv"
+            if not fpath.exists():
+                raise FileNotFoundError(
+                    f"Signature {sig_type}/{name} is listed in "
+                    f"cancerDictionary_index.json but {fpath.name} is missing."
                 )
-                result[sig_type][name] = series
+            df = pd.read_csv(fpath)
+            series = pd.Series(df["value"].values, index=df["gene"].values, name=name)
+            result[sig_type][name] = series
 
     return result
 
@@ -172,6 +171,13 @@ def write_gmt(gmt: dict[str, list[str]], path: str | Path) -> None:
     Path(path).write_text("\n".join(lines) + "\n")
 
 
+def signature_candidates(cancer_type: str) -> list[tuple[str, str]]:
+    """(signature type, cancer type) pairs to try, in order, when none is given."""
+    if cancer_type == "PANCAN":
+        return [("expr", "PANCAN")]
+    return [("CNA", cancer_type), ("expr", cancer_type), ("expr", "PANCAN")]
+
+
 def get_cancer_signature(
     cancer_type: str, sig_type: str | None = None
 ) -> tuple[str, pd.Series]:
@@ -200,16 +206,7 @@ def get_cancer_signature(
                 return (sig_type, series)
         raise ValueError(f"SpaCET does not include {cancer_type} {sig_type} signature.")
 
-    if cancer_type == "PANCAN":
-        comb_list = [("expr", "PANCAN")]
-    else:
-        comb_list = [
-            ("CNA", cancer_type),
-            ("expr", cancer_type),
-            ("expr", "PANCAN"),
-        ]
-
-    for st, ct in comb_list:
+    for st, ct in signature_candidates(cancer_type):
         for name, series in cancer_dict[st].items():
             if ct in name:
                 return (st, series)

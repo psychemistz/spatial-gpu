@@ -323,6 +323,19 @@ class TestExactQP:
         assert (x >= 0).all()
         assert (x.sum(1) >= lo - 1e-9).all() and (x.sum(1) <= hi + 1e-9).all()
 
+    def test_warns_when_not_converged(self):
+        """L3: unconverged problems are reported, not returned silently."""
+        import warnings
+
+        from spatialgpu.deconvolution.core import _qp_box_sum_ipm
+
+        Q, c, lo, hi = self._problems(20, 4, 0.5, seed=3)
+        with pytest.warns(RuntimeWarning, match="did not converge"):
+            _qp_box_sum_ipm(Q, c, lo, hi, xp=np, n_iter=2)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            _qp_box_sum_ipm(Q, c, lo, hi, xp=np)
+
     def test_auto_level2_never_worse_than_constr_optim(self):
         """Exact 'auto' reaches an objective <= R's constrOptim ('r_compat')."""
         rng = np.random.default_rng(0)
@@ -345,3 +358,117 @@ class TestExactQP:
 
 def _qp_pass1(A, b, lo, hi):
     return _enumerate_qp(A.T @ A, -A.T @ b, lo, hi)
+
+
+@pytest.fixture(scope="module")
+def small_visium_adata(tmp_path_factory):
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from _synthetic_visium import make_counts, make_truth, write_visium_dir
+
+    import spatialgpu.deconvolution as spacet
+
+    truth = make_truth(n_rows=10, n_cols=10, seed=1)
+    d = write_visium_dir(make_counts(truth, seed=1), tmp_path_factory.mktemp("v"))
+    return spacet.quality_control(spacet.create_spacet_object_10x(str(d)))
+
+
+class TestStoredReference:
+    """H1: uns['spacet']['deconvolution']['Ref'] is the reference actually used."""
+
+    def test_lihc_ref_includes_normal_liver_and_is_a_copy(self, small_visium_adata):
+        import spatialgpu.deconvolution as spacet
+        from spatialgpu.deconvolution.reference import load_comb_ref
+
+        adata = spacet.deconvolution(small_visium_adata.copy(), cancer_type="LIHC")
+        ref = adata.uns["spacet"]["deconvolution"]["Ref"]
+        prop = adata.uns["spacet"]["deconvolution"]["propMat"]
+        assert "Hepatocyte" in prop.index
+        assert "Hepatocyte" in ref["refProfiles"].columns
+        assert ref is not load_comb_ref()
+
+    def test_editing_stored_ref_does_not_touch_cache(self, small_visium_adata):
+        import spatialgpu.deconvolution as spacet
+        from spatialgpu.deconvolution.reference import load_comb_ref
+
+        before = sorted(load_comb_ref()["lineageTree"])
+        adata = spacet.deconvolution(small_visium_adata.copy(), cancer_type="BRCA")
+        adata.uns["spacet"]["deconvolution"]["Ref"]["lineageTree"]["Injected"] = ["X"]
+        assert sorted(load_comb_ref()["lineageTree"]) == before
+
+
+class TestParallelSolversIdentical:
+    """M1: n_jobs > 1 gives exactly the n_jobs=1 result."""
+
+    @staticmethod
+    def _problem(seed=0, n_spots=12, k=4):
+        rng = np.random.default_rng(seed)
+        A = rng.gamma(0.5, 2000, (120, k))
+        B = (
+            A
+            @ (rng.dirichlet(np.ones(k), n_spots).T * 0.7)
+            * rng.lognormal(0, 0.2, (120, n_spots))
+        )
+        ts = np.full(n_spots, 0.7)
+        ts[0] = 0.0  # a degenerate spot
+        return A, B, k, ts, ts - 2e-5, ts
+
+    @pytest.mark.parametrize(
+        "solver", ["_solve_nnls", "_solve_constr_optim", "_solve_trust_constr"]
+    )
+    def test_n_jobs_identical(self, solver):
+        import spatialgpu.deconvolution.core as core
+
+        A, B, k, ts, lo, hi = self._problem()
+        fn = getattr(core, solver)
+        if solver == "_solve_nnls":
+            one, two = fn(A, B, k, ts, hi, 1), fn(A, B, k, ts, hi, 2)
+        else:
+            one, two = fn(A, B, k, ts, lo, hi, 1), fn(A, B, k, ts, lo, hi, 2)
+        np.testing.assert_array_equal(one, two)
+
+
+class TestLargeDatasetPath:
+    """M2: the >LARGE_DATASET_THRESHOLD path (large malignant inference, chunked
+    Stage 2) runs and recovers known fractions. Thresholds are lowered so a
+    256-spot synthetic dataset takes that path."""
+
+    def test_large_path_recovers_truth(self, monkeypatch, tmp_path):
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from _synthetic_visium import make_counts, make_truth, write_visium_dir
+
+        import spatialgpu.deconvolution as spacet
+        import spatialgpu.deconvolution.core as core
+
+        calls = {"large": 0}
+        orig_large = core._infer_mal_large
+
+        def spy_large(*a, **k):
+            calls["large"] += 1
+            return orig_large(*a, **k)
+
+        monkeypatch.setattr(core, "LARGE_DATASET_THRESHOLD", 200)
+        monkeypatch.setattr(core, "CHUNK_SIZE", 100)
+        monkeypatch.setattr(core, "_infer_mal_large", spy_large)
+
+        truth = make_truth(n_rows=16, n_cols=16, seed=2)
+        d = write_visium_dir(make_counts(truth, seed=2), tmp_path / "v")
+        adata = spacet.quality_control(spacet.create_spacet_object_10x(str(d)))
+        adata = spacet.deconvolution(adata, cancer_type="BRCA")
+
+        assert calls["large"] == 1  # the large-data inference actually ran
+        prop = adata.uns["spacet"]["deconvolution"]["propMat"]
+        assert set(prop.columns) == set(truth.columns)  # all chunks merged
+        assert np.isfinite(prop.values).all() and (prop.values >= -1e-8).all()
+        # The large path infers malignancy from the CNA signature, which this
+        # expression-based synthetic tumour only weakly carries: require a
+        # clearly positive malignant correlation, and tracking elsewhere.
+        for ct in truth.index:
+            est = prop.loc[ct].reindex(truth.columns).values
+            r = np.corrcoef(est, truth.loc[ct].values)[0, 1]
+            assert r > (0.4 if ct == "Malignant" else 0.6), (ct, r)

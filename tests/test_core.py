@@ -190,3 +190,60 @@ class TestConfig:
 
         assert config.gpu.device_id == 1
         assert config.compute.n_jobs == 4
+
+
+class TestDeviceIdKeepsBackend:
+    """M16: setting device_id must not switch a CPU-selected backend to GPU."""
+
+    @staticmethod
+    def _fake_gpu(monkeypatch, backend, detect_ok=True):
+        import cupy
+
+        from spatialgpu.core.backend import BackendType
+
+        class _Dev:
+            def __init__(self, i):
+                self.id = i
+
+            def use(self):
+                pass
+
+        monkeypatch.setattr(cupy.cuda.runtime, "getDeviceCount", lambda: 2)
+        monkeypatch.setattr(cupy.cuda, "Device", _Dev)
+
+        def fake_detect():
+            # mimics a successful _detect_gpu, which selects CUDA
+            backend._gpu_available = detect_ok
+            if detect_ok:
+                backend._backend_type = BackendType.CUDA
+
+        monkeypatch.setattr(backend, "_detect_gpu", fake_detect)
+        backend._gpu_available = True
+
+    def test_cpu_selection_survives_device_change(self, monkeypatch):
+        pytest.importorskip("cupy")
+        from spatialgpu.core.backend import BackendType, get_backend
+
+        b = get_backend()
+        saved = (b._backend_type, b._gpu_available, b._device_id)
+        try:
+            self._fake_gpu(monkeypatch, b)
+            b._backend_type = BackendType.CPU
+            b.device_id = 1
+            assert b.backend_type == BackendType.CPU
+        finally:
+            b._backend_type, b._gpu_available, b._device_id = saved
+
+    def test_failed_refresh_falls_back_to_cpu(self, monkeypatch):
+        pytest.importorskip("cupy")
+        from spatialgpu.core.backend import BackendType, get_backend
+
+        b = get_backend()
+        saved = (b._backend_type, b._gpu_available, b._device_id)
+        try:
+            self._fake_gpu(monkeypatch, b, detect_ok=False)
+            b._backend_type = BackendType.CUDA
+            b.device_id = 1
+            assert b.backend_type == BackendType.CPU
+        finally:
+            b._backend_type, b._gpu_available, b._device_id = saved

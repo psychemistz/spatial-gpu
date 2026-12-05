@@ -446,8 +446,8 @@ def gpu_bipartite_edge_swap(mat, n_swaps=None, seed=None):
     """
     import cupy as cp
 
-    if seed is not None:
-        cp.random.seed(seed)
+    # Local generator: a seed must not reset CuPy's process-wide stream
+    rng = cp.random.RandomState(seed) if seed is not None else cp.random
 
     mat = mat.copy()
     edges_l, edges_r = cp.where(mat == 1)
@@ -460,7 +460,7 @@ def gpu_bipartite_edge_swap(mat, n_swaps=None, seed=None):
         n_swaps = 5 * n_edges
 
     # Pre-generate all random pairs at once
-    rand_pairs = cp.random.randint(0, n_edges, size=(n_swaps, 2))
+    rand_pairs = rng.randint(0, n_edges, size=(n_swaps, 2))
 
     for i in range(n_swaps):
         idx1 = int(rand_pairs[i, 0])

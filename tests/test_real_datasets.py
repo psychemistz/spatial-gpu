@@ -26,8 +26,9 @@ def visium_adata():
     if cache_file.exists():
         return sc.read_h5ad(cache_file)
 
-    # Download Visium mouse brain section
-    # This is a standard 10x Genomics sample dataset
+    # Download Visium mouse brain section (a standard 10x sample dataset)
+    # into the cache, not scanpy's default ./data in the working directory
+    sc.settings.datasetdir = CACHE_DIR
     adata = sc.datasets.visium_sge(sample_id="V1_Mouse_Brain_Sagittal_Anterior")
 
     # Basic preprocessing
@@ -99,6 +100,7 @@ def cosmx_adata():
     return adata
 
 
+@pytest.mark.network  # downloads a 10x dataset; deselected in CI
 class TestVisiumDataset:
     """Tests using real Visium dataset."""
 
@@ -322,6 +324,7 @@ class TestCosMxDataset:
         assert len(result["radii"]) == 15
 
 
+@pytest.mark.network  # downloads a 10x dataset; deselected in CI
 class TestVisualization:
     """Test visualization with real datasets."""
 

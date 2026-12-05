@@ -42,7 +42,7 @@ jobs:
 
       - name: Run tests
         run: |
-          pytest tests/ -v --cov=spatialgpu --cov-report=xml
+          pytest tests/ -v -m "not network" --cov=spatialgpu --cov-report=xml
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
@@ -64,10 +64,11 @@ jobs:
       - name: Install linters
         run: |
           python -m pip install --upgrade pip
-          pip install ruff black
+          # Same versions as .pre-commit-config.yaml
+          pip install "ruff==0.16.1" "black==26.10.1"
 
       - name: Check formatting with black
-        run: black --check --target-version py312 spatialgpu tests
+        run: black --check spatialgpu tests  # targets from pyproject.toml
 
       - name: Lint with ruff
         run: ruff check spatialgpu tests

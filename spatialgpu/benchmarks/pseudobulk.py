@@ -313,17 +313,6 @@ def generate_pseudobulk_titration(
     return adata_bulk, ground_truth
 
 
-def _collapse_to_level1(prop_mat: pd.DataFrame, level1_types: list) -> pd.DataFrame:
-    """Collapse hierarchical propMat to Level 1 types.
-
-    The propMat from deconvolution_bulk has both Level 1 and Level 2 rows.
-    For evaluation against pseudobulk mixed at Level 1 granularity, we
-    keep only Level 1 rows.
-    """
-    available = [t for t in level1_types if t in prop_mat.index]
-    return prop_mat.loc[available]
-
-
 def evaluate_deconvolution(
     estimated: pd.DataFrame,
     ground_truth: pd.DataFrame,

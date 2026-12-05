@@ -112,6 +112,46 @@ def _rm_duplicates(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _prepare_expression(adata: ad.AnnData, scale_factor: float) -> pd.DataFrame:
+    """Genes x spots: symbols transferred, duplicates removed, TPM + log2."""
+    expr = _get_expression_matrix(adata)
+    expr.index = _transfer_symbol(expr.index.tolist())
+    expr = _rm_duplicates(expr)
+    return _normalize_tpm(expr, scale_factor)
+
+
+def _expression_row(
+    adata: ad.AnnData, gene: str, scale_factor: float | None = None
+) -> pd.Series | None:
+    """One gene's row of the expression matrix, without densifying it.
+
+    Same values as ``_rm_duplicates`` (and, with ``scale_factor``,
+    ``_normalize_tpm``) applied to ``_get_expression_matrix(adata)``, indexed
+    by spot. Returns None if the gene is absent.
+    """
+    names = np.asarray(_transfer_symbol(adata.var_names.tolist()))
+    hits = np.flatnonzero(names == gene)
+    if hits.size == 0:
+        return None
+    X = adata.X
+    X = X.tocsc() if sparse.issparse(X) else np.asarray(X)
+    totals = np.asarray(X.sum(axis=0), dtype=np.float64).ravel()
+    # Rows _rm_duplicates keeps: the same sort on the same totals
+    kept = np.ones(len(names), dtype=bool)
+    if pd.Index(names).duplicated().any():
+        order = pd.Series(totals).sort_values(ascending=False).index.to_numpy()
+        kept[order] = ~pd.Index(names[order]).duplicated(keep="first")
+    row_idx = hits[kept[hits]][0]
+    col = X[:, [row_idx]]
+    row = np.asarray(col.toarray() if sparse.issparse(col) else col, np.float64)
+    row = row.ravel()
+    if scale_factor is not None:
+        col_sums = np.asarray(X[:, kept].sum(axis=1), dtype=np.float64).ravel()
+        col_sums[col_sums == 0] = 1  # avoid division by zero
+        row = np.log2(row / col_sums * scale_factor + 1)
+    return pd.Series(row, index=adata.obs_names.tolist(), name=gene)
+
+
 # ---------------------------------------------------------------------------
 # 1. Activity Inference
 # ---------------------------------------------------------------------------
@@ -200,6 +240,72 @@ def secact_inference(
 # ---------------------------------------------------------------------------
 
 
+def _sp_correlation_filter(
+    act_new: pd.DataFrame,
+    expr_aggr: pd.DataFrame,
+    vectorized: bool = False,
+    xp=np,
+) -> pd.DataFrame:
+    """Spearman r/p of activity vs neighbour-aggregated expression, per protein.
+
+    Returns a DataFrame indexed like ``act_new`` with columns r, p, padj.
+    Proteins without an expression row, or with a constant row (r undefined),
+    get NaN and are left out of the BH family, as scipy.stats.spearmanr does.
+
+    ``vectorized=False`` loops scipy.stats.spearmanr (the reference).
+    ``vectorized=True`` ranks all rows at once with ``xp`` (NumPy or CuPy).
+    """
+    common = [g for g in act_new.index if g in expr_aggr.index]
+    r = pd.Series(np.nan, index=act_new.index)
+    p = pd.Series(np.nan, index=act_new.index)
+
+    if common and not vectorized:
+        for gene in common:
+            r[gene], p[gene] = stats.spearmanr(
+                act_new.loc[gene].values, expr_aggr.loc[gene].values
+            )
+    elif common:
+        if xp is np:
+            from scipy.stats import rankdata
+
+            def _rank(a):
+                return rankdata(a, method="average", axis=1)
+
+        else:
+            from spatialgpu.core.gpu_ops import gpu_rankdata
+
+            def _rank(a):
+                return gpu_rankdata(a, method="average", axis=1)
+
+        a = _rank(xp.asarray(act_new.loc[common].values, dtype=xp.float64))
+        e = _rank(xp.asarray(expr_aggr.loc[common].values, dtype=xp.float64))
+        a = a - a.mean(axis=1, keepdims=True)
+        e = e - e.mean(axis=1, keepdims=True)
+        num = (a * e).sum(axis=1)
+        den = xp.sqrt((a**2).sum(axis=1) * (e**2).sum(axis=1))
+        # A constant row has no defined correlation: NaN (as scipy gives),
+        # which also keeps it out of the BH family. r=0 would add a p=1 test.
+        r_vals = xp.where(den == 0, xp.nan, num / xp.where(den == 0, 1.0, den))
+        r_vals = r_vals.get() if xp is not np else r_vals
+        n_obs = a.shape[1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t_vals = r_vals * np.sqrt((n_obs - 2) / (1 - r_vals**2 + 1e-300))
+        r[common] = r_vals
+        p[common] = 2 * stats.t.sf(np.abs(t_vals), df=n_obs - 2)
+
+    corr_df = pd.DataFrame({"r": r, "p": p})
+    padj = np.full(len(corr_df), np.nan)
+    valid = ~corr_df["p"].isna()
+    if valid.any():
+        from statsmodels.stats.multitest import multipletests
+
+        _, padj[valid.values], _, _ = multipletests(
+            corr_df.loc[valid, "p"].values, method="fdr_bh"
+        )
+    corr_df["padj"] = padj
+    return corr_df
+
+
 def secact_signaling_patterns(
     adata: ad.AnnData,
     k: int | list[int] = 3,
@@ -249,10 +355,7 @@ def secact_signaling_patterns(
     # Step 1: Filter by Spearman correlation with neighbor-aggregated expression
     logger.info("Step 1. Filtering secreted proteins")
 
-    expr = _get_expression_matrix(adata)
-    expr.index = _transfer_symbol(expr.index.tolist())
-    expr = _rm_duplicates(expr)
-    expr = _normalize_tpm(expr, scale_factor)
+    expr = _prepare_expression(adata, scale_factor)
 
     # Compute spatial weights
     weights = cal_weights(adata, radius=radius, sigma=sigma, diag_as_zero=True)
@@ -267,11 +370,8 @@ def secact_signaling_patterns(
 
     # Use sparse matmul to avoid dense n×n weight matrix
     if sparse.issparse(weights):
-        expr_new_aggr = (
-            (expr_new.values @ weights).A
-            if sparse.issparse(expr_new.values @ weights)
-            else expr_new.values @ weights
-        )
+        # dense @ sparse is a dense ndarray
+        expr_new_aggr = np.asarray(expr_new.values @ weights)
     else:
         expr_new_aggr = expr_new.values @ np.asarray(weights)
 
@@ -279,65 +379,16 @@ def secact_signaling_patterns(
         expr_new_aggr, index=expr_new.index, columns=common_spots
     )
 
-    # Spearman correlation for each secreted protein
+    # Spearman correlation for each secreted protein (vectorized on GPU)
     from spatialgpu.core.backend import get_backend as _get_backend
 
     _backend = _get_backend()
-
     if _backend.is_gpu_active:
         import cupy as cp
 
-        from spatialgpu.core.gpu_ops import gpu_rankdata
-
-        # Vectorized Spearman for all genes at once
-        _common_genes = [g for g in act_new.index if g in expr_new_aggr.index]
-        _other_genes = [g for g in act_new.index if g not in expr_new_aggr.index]
-
-        if _common_genes:
-            _act_vals = cp.asarray(act_new.loc[_common_genes].values)
-            _exp_vals = cp.asarray(expr_new_aggr.loc[_common_genes].values)
-            _act_ranked = gpu_rankdata(_act_vals, method="average", axis=1)
-            _exp_ranked = gpu_rankdata(_exp_vals, method="average", axis=1)
-            _act_c = _act_ranked - _act_ranked.mean(axis=1, keepdims=True)
-            _exp_c = _exp_ranked - _exp_ranked.mean(axis=1, keepdims=True)
-            _num = (_act_c * _exp_c).sum(axis=1)
-            _den = cp.sqrt((_act_c**2).sum(axis=1) * (_exp_c**2).sum(axis=1))
-            _den = cp.where(_den == 0, 1.0, _den)
-            _r_vals = cp.asnumpy(_num / _den)
-            _n_obs = _act_vals.shape[1]
-            _t_vals = _r_vals * np.sqrt((_n_obs - 2) / (1 - _r_vals**2 + 1e-300))
-            _p_vals = 2 * stats.t.sf(np.abs(_t_vals), df=_n_obs - 2)
-            corr_data = [
-                {"gene": g, "r": _r_vals[i], "p": _p_vals[i]}
-                for i, g in enumerate(_common_genes)
-            ]
-        else:
-            corr_data = []
-        corr_data.extend([{"gene": g, "r": np.nan, "p": np.nan} for g in _other_genes])
+        corr_df = _sp_correlation_filter(act_new, expr_new_aggr, vectorized=True, xp=cp)
     else:
-        corr_data = []
-        for gene in act_new.index:
-            act_gene = act_new.loc[gene].values
-            if gene in expr_new.index:
-                exp_gene = expr_new_aggr.loc[gene].values
-                r, p = stats.spearmanr(act_gene, exp_gene)
-                corr_data.append({"gene": gene, "r": r, "p": p})
-            else:
-                corr_data.append({"gene": gene, "r": np.nan, "p": np.nan})
-
-    corr_df = pd.DataFrame(corr_data).set_index("gene")
-
-    # BH correction
-    valid_mask = ~corr_df["p"].isna()
-    padj = np.full(len(corr_df), np.nan)
-    if valid_mask.any():
-        from statsmodels.stats.multitest import multipletests
-
-        _, padj_valid, _, _ = multipletests(
-            corr_df.loc[valid_mask, "p"].values, method="fdr_bh"
-        )
-        padj[valid_mask.values] = padj_valid
-    corr_df["padj"] = padj
+        corr_df = _sp_correlation_filter(act_new, expr_new_aggr)
 
     # Filter: r > 0.05 and padj < 0.01
     keep_mask = ~corr_df["r"].isna() & (corr_df["r"] > 0.05) & (corr_df["padj"] < 0.01)
@@ -398,7 +449,6 @@ def secact_signaling_patterns(
             # Select optimal k by silhouette coefficient
             best_k = k[0]
             best_sil = -1.0
-            sil_scores = []
             for ki in k:
                 model = NMF(n_components=ki, random_state=seed, max_iter=500)
                 W = model.fit_transform(act_nneg)
@@ -407,7 +457,6 @@ def secact_signaling_patterns(
                     sil = silhouette_score(act_nneg, labels)
                 else:
                     sil = 0.0
-                sil_scores.append(sil)
                 if sil > best_sil:
                     best_sil = sil
                     best_k = ki
@@ -461,6 +510,12 @@ def secact_pattern_genes(
         raise ValueError("Run secact_signaling_patterns() first.")
 
     weight_W = secact_out[KEY_PATTERN]["weight_W"].copy()
+    k = weight_W.shape[1]
+    if not 1 <= n <= k:
+        # n is 1-based; n=0 would silently index the last pattern
+        raise ValueError(
+            f"n must be between 1 and {k} (patterns are 1-based), got {n}."
+        )
     n_idx = n - 1  # convert to 0-based
 
     # R logic: double non-target columns, keep rows where target is max
@@ -490,12 +545,14 @@ def _scalar1(v: np.ndarray) -> np.ndarray:
 
 def _prepare_velocity_data(
     adata: ad.AnnData,
+    gene: str,
     scale_factor: float,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Extract clipped activity z-scores and normalized expression.
+) -> tuple[pd.DataFrame, pd.Series | None]:
+    """Extract clipped activity z-scores and the gene's normalized expression.
 
-    Returns (act, expr) where act has negatives clipped to 0 and
-    expr is TPM-normalized + log2-transformed.
+    Returns (act, expr_row) where act has negatives clipped to 0 and
+    expr_row is the gene's TPM-normalized + log2-transformed row (None if
+    the gene is absent).
     """
     secact_out = _ensure_secact(adata)
     if KEY_SECRETED_PROTEIN_ACTIVITY not in secact_out:
@@ -504,85 +561,38 @@ def _prepare_velocity_data(
     act = secact_out[KEY_SECRETED_PROTEIN_ACTIVITY]["zscore"].copy()
     act = act.clip(lower=0)
 
-    expr = _get_expression_matrix(adata)
-    expr.index = _transfer_symbol(expr.index.tolist())
-    expr = _rm_duplicates(expr)
-    expr = _normalize_tpm(expr, scale_factor)
-
-    return act, expr
-
-
-def _densify_weights(weights, is_gpu: bool):
-    """Convert spatial weight matrix to dense (GPU or CPU).
-
-    Parameters
-    ----------
-    weights : sparse or dense array
-        Spatial weight matrix from ``cal_weights``.
-    is_gpu : bool
-        Whether GPU backend is active.
-
-    Returns
-    -------
-    Dense weight matrix (cupy array on GPU, numpy array on CPU).
-    """
-    if is_gpu:
-        import cupy as cp
-
-        if sparse.issparse(weights):
-            return cp.asarray(weights.toarray())
-        return cp.asarray(weights)
-
-    if sparse.issparse(weights):
-        dense_gb = weights.shape[0] * weights.shape[1] * 8 / 1e9
-        if dense_gb > 4:
-            warnings.warn(
-                f"Densifying {weights.shape} weight matrix ({dense_gb:.1f} GB). "
-                f"Consider reducing spot count.",
-                ResourceWarning,
-                stacklevel=2,
-            )
-        return weights.toarray()
-    return np.asarray(weights)
+    return act, _expression_row(adata, gene, scale_factor)
 
 
 def _build_weighted_matrix(
     gene: str,
     expr_new: pd.DataFrame,
     act_new: pd.DataFrame,
-    weights_dense,
+    weights: sparse.spmatrix,
     n_spots: int,
     is_gpu: bool,
-) -> np.ndarray:
+) -> sparse.csr_matrix:
     """Build weighted matrix: W[i,j] = weights[i,j] * expr[gene,i] * act[gene,j].
 
-    Returns a numpy (n_spots, n_spots) array regardless of backend.
+    Only the stored entries of the sparse ``weights`` are scaled (on the GPU
+    when ``is_gpu``); returns a scipy CSR matrix regardless of backend.
     """
-    if gene not in expr_new.index:
-        return np.zeros((n_spots, n_spots))
+    if gene not in expr_new.index or gene not in act_new.index:
+        return sparse.csr_matrix((n_spots, n_spots))
 
+    w = sparse.csr_matrix(weights)
+    rows = np.repeat(np.arange(n_spots), np.diff(w.indptr))
     expr_gene = expr_new.loc[gene].values
-    w_sub = weights_dense[:n_spots, :n_spots]
+    act_gene = act_new.loc[gene].values
 
     if is_gpu:
         import cupy as cp
 
-        expr_gpu = cp.asarray(expr_gene)
-        result_gpu = w_sub * expr_gpu[:, cp.newaxis]
-        if gene in act_new.index:
-            act_gpu = cp.asarray(act_new.loc[gene].values)
-            result_gpu = result_gpu * act_gpu[cp.newaxis, :]
-        else:
-            result_gpu = cp.zeros_like(result_gpu)
-        return cp.asnumpy(result_gpu)
-
-    # CPU path
-    result = w_sub * expr_gene[:, np.newaxis]
-    if gene in act_new.index:
-        result = result * act_new.loc[gene].values[np.newaxis, :]
+        data = cp.asarray(w.data) * cp.asarray(expr_gene)[cp.asarray(rows)]
+        data = cp.asnumpy(data * cp.asarray(act_gene)[cp.asarray(w.indices)])
     else:
-        result = np.zeros_like(result)
-    return result
+        data = w.data * expr_gene[rows] * act_gene[w.indices]
+    return sparse.csr_matrix((data, w.indices, w.indptr), shape=w.shape)
 
 
 def _compute_velocity_arrows(
@@ -595,7 +605,7 @@ def _compute_velocity_arrows(
 
     Parameters
     ----------
-    weights_new : ndarray (n_spots, n_spots)
+    weights_new : sparse or dense (n_spots, n_spots)
         Gene-weighted spatial matrix.
     coords : ndarray (n_spots, 2)
         Spot spatial coordinates.
@@ -620,11 +630,13 @@ def _compute_velocity_arrows(
     ]
     arrows = []
 
+    # Row i of w holds spot i's outgoing (sending) or incoming (receiving) weights
+    w = sparse.csr_matrix(weights_new if signal_mode == "sending" else weights_new.T)
+    w.sort_indices()
+
     for i in range(n_spots):
-        if signal_mode == "sending":
-            w_slice = weights_new[i, :]
-        else:
-            w_slice = weights_new[:, i]
+        w_slice = w.data[w.indptr[i] : w.indptr[i + 1]]
+        cols = w.indices[w.indptr[i] : w.indptr[i + 1]]
 
         vector_len = np.sum(w_slice)
         if vector_len == 0:
@@ -635,9 +647,9 @@ def _compute_velocity_arrows(
             continue
 
         if signal_mode == "sending":
-            neighbor_coords = coords[neighbors_mask] - coords[i]
+            neighbor_coords = coords[cols[neighbors_mask]] - coords[i]
         else:
-            neighbor_coords = coords[i] - coords[neighbors_mask]
+            neighbor_coords = coords[i] - coords[cols[neighbors_mask]]
         neighbor_values = w_slice[neighbors_mask]
 
         # Normalize each neighbor direction to unit vector
@@ -765,28 +777,29 @@ def secact_signaling_velocity(
     """
     from spatialgpu.core.backend import get_backend as _get_backend
 
-    # 1. Prepare data
-    act, expr = _prepare_velocity_data(adata, scale_factor)
+    # 1. Prepare data (only the requested gene's expression row)
+    act, expr_row = _prepare_velocity_data(adata, gene, scale_factor)
 
     spot_names = adata.obs_names.tolist()
-    common_spots = [s for s in spot_names if s in act.columns and s in expr.columns]
+    common_spots = [s for s in spot_names if s in act.columns]
     n_spots = len(common_spots)
     act_new = act[common_spots]
-    expr_new = expr[common_spots]
+    expr_new = pd.DataFrame(columns=common_spots, dtype=np.float64)
+    if expr_row is not None:
+        expr_new.loc[gene] = expr_row[common_spots]
     spot_idx = adata.obs_names.get_indexer(common_spots)
 
-    # 2. Spatial weights → dense
+    # 2. Spatial weights (sparse)
     _backend = _get_backend()
     weights = cal_weights(adata, radius=radius, sigma=sigma, diag_as_zero=True)
     weights = weights[spot_idx][:, spot_idx]
-    weights_dense = _densify_weights(weights, is_gpu=_backend.is_gpu_active)
 
     # 3. Gene-weighted matrix: W[i,j] = weights[i,j] * expr[gene,i] * act[gene,j]
     weights_new = _build_weighted_matrix(
         gene,
         expr_new,
         act_new,
-        weights_dense,
+        weights,
         n_spots,
         is_gpu=_backend.is_gpu_active,
     )
@@ -876,9 +889,7 @@ def secact_signaling_velocity_scst(
     act = secact_out[KEY_SECRETED_PROTEIN_ACTIVITY]["zscore"].copy()
     act = act.clip(lower=0)
 
-    expr = _get_expression_matrix(adata)
-    expr.index = _transfer_symbol(expr.index.tolist())
-    expr = _rm_duplicates(expr)
+    expr_row = _expression_row(adata, secreted_protein)
 
     coords = np.column_stack(
         [adata.obs["coordinate_x_um"].values, adata.obs["coordinate_y_um"].values]
@@ -897,7 +908,7 @@ def secact_signaling_velocity_scst(
     if (
         len(sender_idx) == 0
         or len(receiver_idx) == 0
-        or secreted_protein not in expr.index
+        or expr_row is None
         or secreted_protein not in act.index
     ):
         arrows = empty_arrows
@@ -926,7 +937,7 @@ def secact_signaling_velocity_scst(
 
             # Vectorised expression / activity check
             cell_names = adata.obs_names
-            expr_vals = expr.loc[secreted_protein, cell_names[s_global]].values
+            expr_vals = expr_row.loc[cell_names[s_global]].values
             act_vals = act.loc[secreted_protein, cell_names[r_global]].values
             valid = (expr_vals > 0) & (act_vals > 0)
 
@@ -1026,10 +1037,7 @@ def secact_spatial_ccc(
     act = act.clip(lower=0)
 
     # Expression
-    expr = _get_expression_matrix(adata)
-    expr.index = _transfer_symbol(expr.index.tolist())
-    expr = _rm_duplicates(expr)
-    expr = _normalize_tpm(expr, scale_factor)
+    expr = _prepare_expression(adata, scale_factor)
 
     # Neighbor graph via KDTree
     logger.info("Step 1. Filtering")
@@ -1079,31 +1087,9 @@ def secact_spatial_ccc(
         columns=common_spots,
     )
 
-    # Filter SPs by Spearman correlation (reuse if available)
-    if "ccc_SP" in secact_out and secact_out["ccc_SP"] is not None:
-        corr_df = secact_out["ccc_SP"]
-    else:
-        corr_data = []
-        for gene_name in act_new.index:
-            act_gene = act_new.loc[gene_name].values
-            if gene_name in expr_new.index:
-                exp_gene = expr_new_aggr.loc[gene_name].values
-                r, p = stats.spearmanr(act_gene, exp_gene)
-                corr_data.append({"gene": gene_name, "r": r, "p": p})
-            else:
-                corr_data.append({"gene": gene_name, "r": np.nan, "p": np.nan})
-        corr_df = pd.DataFrame(corr_data).set_index("gene")
-
-        valid_mask = ~corr_df["p"].isna()
-        padj = np.full(len(corr_df), np.nan)
-        if valid_mask.any():
-            from statsmodels.stats.multitest import multipletests
-
-            _, padj_valid, _, _ = multipletests(
-                corr_df.loc[valid_mask, "p"].values, method="fdr_bh"
-            )
-            padj[valid_mask.values] = padj_valid
-        corr_df["padj"] = padj
+    # Filter SPs by Spearman correlation. Always recomputed: a stored ccc_SP
+    # may come from another radius or another dataset state.
+    corr_df = _sp_correlation_filter(act_new, expr_new_aggr)
 
     keep_mask = ~corr_df["r"].isna() & (corr_df["r"] > 0.05) & (corr_df["padj"] < 0.01)
     corr_genes = corr_df.index[keep_mask].tolist()
@@ -1156,49 +1142,30 @@ def secact_spatial_ccc(
             exp_sp = expr_new.loc[sp].values
             act_sp = act_new.loc[sp].values
 
-            # Direction 1: exp(ct1) * act(ct2)
-            ccc_vec = exp_sp[pair_i] * act_sp[pair_j]
-            n_comm = np.sum(ccc_vec > 0)
-            pos_ratio = n_comm / n_neighbor
+            # Both directions: exp(sender) * act(receiver)
+            directions = (
+                (ct1, ct2, cells1, cells2, pair_i, pair_j, bg_i, bg_j),
+                (ct2, ct1, cells2, cells1, pair_j, pair_i, bg_j, bg_i),
+            )
+            for sender, receiver, c_s, c_r, p_s, p_r, b_s, b_r in directions:
+                ccc_vec = exp_sp[p_s] * act_sp[p_r]
+                n_comm = np.sum(ccc_vec > 0)
+                pos_ratio = n_comm / n_neighbor
+                if pos_ratio <= ratio_cutoff:
+                    continue
 
-            if pos_ratio > ratio_cutoff:
                 ccc_raw = np.mean(ccc_vec)
-                bg_vec = exp_sp[bg_i] * act_sp[bg_j]
+                bg_vec = exp_sp[b_s] * act_sp[b_r]
                 bg_means = bg_vec.reshape(n_background, n_neighbor).mean(axis=1)
                 pv = (np.sum(bg_means >= ccc_raw) + 1) / (n_background + 1)
 
                 ccc_results.append(
                     {
-                        "sender": ct1,
+                        "sender": sender,
                         "secretedProtein": sp,
-                        "receiver": ct2,
-                        "sender_count": len(cells1),
-                        "receiver_count": len(cells2),
-                        "neighboringCellPairs": n_neighbor,
-                        "communicatingCellPairs": int(n_comm),
-                        "ratio": pos_ratio,
-                        "pv": pv,
-                    }
-                )
-
-            # Direction 2: exp(ct2) * act(ct1)
-            ccc_vec = exp_sp[pair_j] * act_sp[pair_i]
-            n_comm = np.sum(ccc_vec > 0)
-            pos_ratio = n_comm / n_neighbor
-
-            if pos_ratio > ratio_cutoff:
-                ccc_raw = np.mean(ccc_vec)
-                bg_vec = exp_sp[bg_j] * act_sp[bg_i]
-                bg_means = bg_vec.reshape(n_background, n_neighbor).mean(axis=1)
-                pv = (np.sum(bg_means >= ccc_raw) + 1) / (n_background + 1)
-
-                ccc_results.append(
-                    {
-                        "sender": ct2,
-                        "secretedProtein": sp,
-                        "receiver": ct1,
-                        "sender_count": len(cells2),
-                        "receiver_count": len(cells1),
+                        "receiver": receiver,
+                        "sender_count": len(c_s),
+                        "receiver_count": len(c_r),
                         "neighboringCellPairs": n_neighbor,
                         "communicatingCellPairs": int(n_comm),
                         "ratio": pos_ratio,
@@ -1337,8 +1304,10 @@ def secact_survival_data(
     mat = activity_matrix.T
     common = mat.index.intersection(survival_data.index)
 
-    values = mat.loc[common, protein]
-    surv = survival_data.loc[common, ["Time", "Event"]].copy()
+    # Samples without an activity value belong to neither group (NaN >= t is
+    # False, so they would otherwise fall into "low")
+    values = mat.loc[common, protein].dropna()
+    surv = survival_data.loc[values.index, ["Time", "Event"]].copy()
 
     if cutoff == "median":
         threshold = values.median()

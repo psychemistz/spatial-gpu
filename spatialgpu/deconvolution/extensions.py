@@ -439,24 +439,7 @@ def deconvolution_malignant_custom_scrnaseq(
     AnnData with updated deconvolution results.
     """
     # --- Validation ---
-    if UNS_SPACET not in adata.uns or KEY_DECONV not in adata.uns[UNS_SPACET]:
-        raise ValueError(
-            "Please run deconvolution first using spatialgpu.deconvolution.core.deconvolution."
-        )
-
-    deconv = adata.uns[UNS_SPACET][KEY_DECONV]
-    res_deconv: pd.DataFrame = deconv[KEY_PROPMAT]
-
-    if malignant not in res_deconv.index:
-        raise ValueError(
-            f"Malignant cell type '{malignant}' not found in deconvolution results."
-        )
-
-    lineage_tree_orig = deconv[KEY_REF]["lineageTree"]
-    if malignant in lineage_tree_orig and len(lineage_tree_orig[malignant]) > 1:
-        raise ValueError(
-            "Deconvolution results already include multiple malignant cell states."
-        )
+    deconv, res_deconv, lineage_tree_orig = _validate_malignant_inputs(adata, malignant)
 
     if sc_counts is None or sc_annotation is None or sc_lineage_tree is None:
         raise ValueError(
@@ -492,28 +475,13 @@ def deconvolution_malignant_custom_scrnaseq(
 
     # --- Get ST counts ---
     logger.info("2. Deconvolve malignant cells.")
-    counts = _get_counts_genes_by_spots(adata)
-    gene_names = np.array(adata.var_names)
-    spot_names = np.array(adata.obs_names)
-
-    # Filter zero-sum genes
-    counts, gene_names = filter_zero_genes(counts, gene_names)
+    # No mouse->human conversion here (decision D-M2 in docs/TECH_DEBT.md)
+    counts, gene_names, spot_names = _prepare_counts(adata, to_human=False)
 
     # --- Known cell fractions (non-malignant) ---
-    known_cell_types = [k for k in lineage_tree_orig.keys() if k != malignant]
-    known_fractions = list(known_cell_types)
-    if LABEL_UNIDENTIFIABLE in res_deconv.index:
-        known_fractions.append(LABEL_UNIDENTIFIABLE)
-
-    mal_prop_known = res_deconv.loc[known_fractions]
-
-    # Known cell reference
-    orig_ref = deconv[KEY_REF]["refProfiles"]
-    if isinstance(orig_ref, pd.DataFrame):
-        known_cols = [c for c in known_cell_types if c in orig_ref.columns]
-        mal_ref_known = orig_ref[known_cols]
-    else:
-        mal_ref_known = None
+    mal_prop_known, mal_ref_known = _prepare_known_fractions(
+        deconv, res_deconv, lineage_tree_orig, malignant
+    )
 
     # --- Deconvolve ---
     prop_mat_new = _spatial_deconv(
@@ -528,16 +496,15 @@ def deconvolution_malignant_custom_scrnaseq(
     )
 
     # Merge: keep existing + add new rows (exclude the parent lineage name)
-    lineage_parent = list(sc_lineage_tree.keys())[0]
-    new_rows = prop_mat_new.loc[~prop_mat_new.index.isin([lineage_parent])]
-    prop_mat_merged = pd.concat([res_deconv, new_rows])
-
-    # Update adata
-    deconv[KEY_PROPMAT] = prop_mat_merged
     deconv[KEY_MALREF] = ref_new
-    adata.uns[UNS_SPACET][KEY_DECONV] = deconv
-    adata.uns[UNS_SPACET][KEY_PROPMAT_COLS] = list(prop_mat_merged.index)
-    adata.obsm[OBSM_SPACET_PROPMAT] = prop_mat_merged.T.reindex(adata.obs_names).values
+    _merge_and_store_results(
+        adata,
+        deconv,
+        res_deconv,
+        prop_mat_new,
+        malignant,
+        parent=list(sc_lineage_tree.keys())[0],
+    )
 
     return adata
 
@@ -693,9 +660,12 @@ def generate_ref(
 def _validate_malignant_inputs(
     adata: ad.AnnData,
     malignant: str,
-    malignant_cutoff: float,
+    malignant_cutoff: float | None = None,
 ) -> tuple[dict, pd.DataFrame, dict]:
     """Validate prerequisites for malignant deconvolution.
+
+    ``malignant_cutoff`` is checked only when given (the custom-scRNA path
+    has no cutoff).
 
     Returns
     -------
@@ -722,7 +692,7 @@ def _validate_malignant_inputs(
             "Further deconvolution is not recommended."
         )
 
-    if not 0 <= malignant_cutoff <= 1:
+    if malignant_cutoff is not None and not 0 <= malignant_cutoff <= 1:
         raise ValueError("malignant_cutoff must be between 0 and 1.")
 
     return deconv, res_deconv, lineage_tree
@@ -730,8 +700,11 @@ def _validate_malignant_inputs(
 
 def _prepare_counts(
     adata: ad.AnnData,
+    to_human: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Get counts (genes x spots), filter zero-sum genes, convert mouse genes.
+
+    ``to_human=False`` skips the mouse-to-human conversion.
 
     Returns
     -------
@@ -745,7 +718,8 @@ def _prepare_counts(
     counts, gene_names = filter_zero_genes(counts, gene_names)
 
     # Mouse-to-human gene conversion
-    counts, gene_names = ensure_human_genes(adata, counts, gene_names)
+    if to_human:
+        counts, gene_names = ensure_human_genes(adata, counts, gene_names)
 
     return counts, gene_names, spot_names
 
@@ -805,7 +779,6 @@ def _cluster_malignant_spots(
     """
     import scanpy as sc
 
-    np.random.seed(123)
     logger.info("Clustering malignant spots.")
 
     # Create temporary AnnData for scanpy processing (spots x genes)
@@ -941,18 +914,39 @@ def _prepare_known_fractions(
     return mal_prop_known, mal_ref_known
 
 
+def _record_malignant_states(
+    deconv: dict, malignant: str, state_names: list[str]
+) -> None:
+    """Record the new states under ``malignant`` in a copy of Ref's lineage tree.
+
+    _validate_malignant_inputs refuses a second split when the lineage already
+    lists more than one state; without this record a second call duplicated
+    the state rows in propMat.
+    """
+    ref = dict(deconv[KEY_REF])
+    ref["lineageTree"] = {**ref["lineageTree"], malignant: list(state_names)}
+    deconv[KEY_REF] = ref
+
+
 def _merge_and_store_results(
     adata: ad.AnnData,
     deconv: dict,
     res_deconv: pd.DataFrame,
     prop_mat_new: pd.DataFrame,
     malignant: str,
+    parent: str | None = None,
 ) -> None:
-    """Merge new malignant state rows into existing results and update adata."""
-    new_rows = prop_mat_new.loc[~prop_mat_new.index.isin([malignant])]
+    """Merge new malignant state rows into existing results and update adata.
+
+    ``parent`` is the lineage row dropped from ``prop_mat_new`` (default:
+    ``malignant``); the custom-scRNA path names it in its own lineage tree.
+    """
+    parent = malignant if parent is None else parent
+    new_rows = prop_mat_new.loc[~prop_mat_new.index.isin([parent])]
     prop_mat_merged = pd.concat([res_deconv, new_rows])
 
     deconv[KEY_PROPMAT] = prop_mat_merged
+    _record_malignant_states(deconv, malignant, list(new_rows.index))
     adata.uns[UNS_SPACET][KEY_DECONV] = deconv
     adata.uns[UNS_SPACET][KEY_PROPMAT_COLS] = list(prop_mat_merged.index)
     adata.obsm[OBSM_SPACET_PROPMAT] = prop_mat_merged.T.reindex(adata.obs_names).values
@@ -1265,10 +1259,7 @@ def _validate_sc_inputs(
         raise ValueError("sc_annotation must have a 'cellType' column.")
 
     # Check dimensions
-    if isinstance(sc_counts, pd.DataFrame):
-        n_cells_counts = sc_counts.shape[1]
-    else:
-        n_cells_counts = sc_counts.shape[1]
+    n_cells_counts = sc_counts.shape[1]
 
     n_cells_anno = len(sc_annotation)
 
@@ -1328,7 +1319,9 @@ def _downsample_cells(
     -------
     tuple of downsampled (sc_counts, sc_annotation).
     """
-    np.random.seed(123)
+    # Local generator (same draws as the old np.random.seed(123)) so the
+    # caller's global NumPy stream is not reset
+    rng = np.random.RandomState(123)
 
     cell_ids = sc_annotation["cellID"].astype(str).values
     cell_types = sc_annotation[COL_CELLTYPE].astype(str).values
@@ -1345,7 +1338,7 @@ def _downsample_cells(
         n = len(ids)
         if n > n_cell_each_lineage:
             n = n_cell_each_lineage
-        sampled = list(np.random.choice(ids, size=n, replace=False))
+        sampled = list(rng.choice(ids, size=n, replace=False))
         keep_ids.extend(sampled)
 
     # Subset

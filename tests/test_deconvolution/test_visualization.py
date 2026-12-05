@@ -386,6 +386,87 @@ class TestVisualizeColocalization:
             visualize_colocalization(mock_adata)
 
 
+class TestCellTypePairAlignment:
+    """H5: groups follow propMat columns; coords/LR scores follow obs_names."""
+
+    PAIR = "CAF_Macrophage M2"
+
+    @staticmethod
+    def _reorder_cci(adata, columns):
+        """Store propMat and groupMat in the given spot order (as cci results are)."""
+        deconv = adata.uns["spacet"]["deconvolution"]
+        deconv["propMat"] = deconv["propMat"][columns]
+        inter = adata.uns["spacet"]["CCI"]["interaction"]
+        inter["groupMat"] = inter["groupMat"][columns]
+        return inter["groupMat"].loc[TestCellTypePairAlignment.PAIR]
+
+    def _both_points(self, fig, adata):
+        coords = _get_spot_coordinates(adata)
+        spot_at = {tuple(c): s for c, s in zip(coords, adata.obs_names)}
+        both = [pc for pc in fig.axes[0].collections if pc.get_label() == "Both"]
+        return {spot_at[tuple(xy)] for xy in both[0].get_offsets()}
+
+    def test_panel1_groups_on_own_spots(self, mock_adata_with_cci):
+        adata = mock_adata_with_cci
+        groups = self._reorder_cci(adata, list(adata.obs_names[::-1]))
+        fig = visualize_cell_type_pair(adata, cell_type_pair=("CAF", "Macrophage M2"))
+        assert self._both_points(fig, adata) == set(groups[groups == "Both"].index)
+        plt.close(fig)
+
+    def test_missing_spot_and_lr_scores_by_name(self, mock_adata_with_cci):
+        adata = mock_adata_with_cci
+        groups = self._reorder_cci(adata, list(adata.obs_names[1:][::-1]))
+        fig = visualize_cell_type_pair(adata, cell_type_pair=("CAF", "Macrophage M2"))
+        assert self._both_points(fig, adata) == set(groups[groups == "Both"].index)
+
+        lr = pd.Series(
+            np.clip(adata.uns["spacet"]["CCI"]["LRNetworkScore"][1], None, 2.0),
+            index=adata.obs_names,
+        )
+        expected_median = np.median(lr[groups[groups == "Both"].index])
+        medians = [
+            line.get_ydata()[0]
+            for line in fig.axes[2].lines
+            if len(line.get_ydata()) == 2 and line.get_ydata()[0] == line.get_ydata()[1]
+        ]
+        assert any(np.isclose(m, expected_median) for m in medians)
+        plt.close(fig)
+
+    def test_interface_plot_with_missing_spot(self, mock_adata_with_cci):
+        adata = mock_adata_with_cci
+        cci = adata.uns["spacet"]["CCI"]
+        cci["interface"] = cci["interface"].iloc[:, 1:]
+        fig, ax = plt.subplots()
+        visualize_spatial_feature(adata, spatial_type="Interface", ax=ax)
+        n_plotted = sum(len(pc.get_offsets()) for pc in ax.collections)
+        assert n_plotted == adata.n_obs - 1
+        plt.close(fig)
+
+
+class TestDistanceToInterfacePlot:
+    """M5: the plotted permutation P is the stored distance_to_interface P."""
+
+    def test_plot_p_matches_stored(self, mock_adata_with_cci):
+        import re
+
+        from spatialgpu.deconvolution.interaction import distance_to_interface
+        from spatialgpu.deconvolution.visualization import (
+            visualize_distance_to_interface,
+        )
+
+        adata = mock_adata_with_cci
+        pair = ("CAF", "Macrophage M2")
+        distance_to_interface(adata, pair, n_permutation=200)
+        stored = adata.uns["spacet"]["CCI"]["distance_to_interface"][
+            "CAF_Macrophage M2"
+        ]
+        fig = visualize_distance_to_interface(adata, pair, n_permutation=200)
+        title = fig.axes[0].get_title()
+        shown = float(re.search(r"P = ([0-9.eE+-]+)", title).group(1))
+        assert shown == float(f"{stored['pvalue']:.3g}")
+        plt.close(fig)
+
+
 class TestVisualizeCellTypePair:
     def test_basic(self, mock_adata_with_cci):
         fig = visualize_cell_type_pair(

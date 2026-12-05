@@ -56,23 +56,24 @@ def generate_synthetic_data(
     """
     import anndata as ad
 
-    if seed is not None:
-        np.random.seed(seed)
+    # Local generator (same draws as np.random.seed(seed)); the caller's
+    # global NumPy stream is left alone
+    rng = np.random.RandomState(seed) if seed is not None else np.random
 
     # Generate count matrix
-    counts = np.random.negative_binomial(2, 0.5, size=(n_cells, n_genes))
+    counts = rng.negative_binomial(2, 0.5, size=(n_cells, n_genes))
 
     # Apply sparsity
-    mask = np.random.random((n_cells, n_genes)) < sparsity
+    mask = rng.random((n_cells, n_genes)) < sparsity
     counts[mask] = 0
 
     X = sparse.csr_matrix(counts.astype(np.float32))
 
     # Generate spatial coordinates
-    coords = np.random.uniform(extent[0], extent[1], size=(n_cells, spatial_dims))
+    coords = rng.uniform(extent[0], extent[1], size=(n_cells, spatial_dims))
 
     # Generate cluster labels
-    clusters = np.random.choice(
+    clusters = rng.choice(
         [f"cluster_{i}" for i in range(n_clusters)],
         size=n_cells,
     )
@@ -145,13 +146,14 @@ def generate_spatial_clusters(
     """
     import anndata as ad
 
-    if seed is not None:
-        np.random.seed(seed)
+    # Local generator (same draws as np.random.seed(seed)); the caller's
+    # global NumPy stream is left alone
+    rng = np.random.RandomState(seed) if seed is not None else np.random
 
     n_cells = n_cells_per_cluster * n_clusters
 
     # Generate cluster centers
-    cluster_centers = np.random.uniform(
+    cluster_centers = rng.uniform(
         extent[0] + cluster_radius,
         extent[1] - cluster_radius,
         size=(n_clusters, 2),
@@ -163,15 +165,15 @@ def generate_spatial_clusters(
 
     for i, center in enumerate(cluster_centers):
         # Generate cells in a circle around center
-        angles = np.random.uniform(0, 2 * np.pi, n_cells_per_cluster)
-        radii = np.random.uniform(0, cluster_radius, n_cells_per_cluster)
+        angles = rng.uniform(0, 2 * np.pi, n_cells_per_cluster)
+        radii = rng.uniform(0, cluster_radius, n_cells_per_cluster)
 
         x = center[0] + radii * np.cos(angles)
         y = center[1] + radii * np.sin(angles)
 
         # Add noise
-        x += np.random.normal(0, noise * cluster_radius, n_cells_per_cluster)
-        y += np.random.normal(0, noise * cluster_radius, n_cells_per_cluster)
+        x += rng.normal(0, noise * cluster_radius, n_cells_per_cluster)
+        y += rng.normal(0, noise * cluster_radius, n_cells_per_cluster)
 
         coords = np.stack([x, y], axis=1)
         all_coords.append(coords)
@@ -195,12 +197,12 @@ def generate_spatial_clusters(
         marker_end = (i + 1) * n_markers
 
         # High expression for marker genes
-        counts[mask, marker_start:marker_end] = np.random.negative_binomial(
+        counts[mask, marker_start:marker_end] = rng.negative_binomial(
             5, 0.3, size=(mask.sum(), n_markers)
         )
 
         # Low background expression for other genes
-        counts[mask] += np.random.negative_binomial(1, 0.8, size=(mask.sum(), n_genes))
+        counts[mask] += rng.negative_binomial(1, 0.8, size=(mask.sum(), n_genes))
 
     X = sparse.csr_matrix(counts)
 
@@ -263,8 +265,9 @@ def generate_image_with_cells(
     >>> result = sp.segmentation.segment_cells(image)
     >>> metrics = sp.segmentation.evaluate_segmentation(result, masks)
     """
-    if seed is not None:
-        np.random.seed(seed)
+    # Local generator (same draws as np.random.seed(seed)); the caller's
+    # global NumPy stream is left alone
+    rng = np.random.RandomState(seed) if seed is not None else np.random
 
     h, w = image_size
     image = np.zeros((h, w), dtype=np.float32)
@@ -280,9 +283,9 @@ def generate_image_with_cells(
     while len(positions) < n_cells and attempts < max_attempts:
         attempts += 1
 
-        r = np.random.randint(*cell_radius_range)
-        y = np.random.randint(r, h - r)
-        x = np.random.randint(r, w - r)
+        r = rng.randint(*cell_radius_range)
+        y = rng.randint(r, h - r)
+        x = rng.randint(r, w - r)
 
         # Check for overlap
         overlaps = False
@@ -308,12 +311,12 @@ def generate_image_with_cells(
         masks[cell_mask] = idx
 
         # Add to image with intensity gradient
-        intensity = np.random.uniform(*intensity_range)
+        intensity = rng.uniform(*intensity_range)
         cell_intensity = intensity * (1 - dist[cell_mask] / r * 0.3)
         image[cell_mask] = np.maximum(image[cell_mask], cell_intensity)
 
     # Add noise
-    image += np.random.normal(0, noise_level, image.shape)
+    image += rng.normal(0, noise_level, image.shape)
     image = np.clip(image, 0, 1)
 
     return image, masks

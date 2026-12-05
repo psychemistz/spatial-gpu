@@ -50,6 +50,14 @@ def get_array_module(x: ArrayLike):
         return np
 
 
+def _is_cupy_sparse(x) -> bool:
+    try:
+        import cupyx.scipy.sparse as cp_sparse
+    except ImportError:
+        return False
+    return cp_sparse.issparse(x)
+
+
 def is_gpu_array(x: ArrayLike) -> bool:
     """
     Check if array is on GPU.
@@ -62,14 +70,13 @@ def is_gpu_array(x: ArrayLike) -> bool:
     Returns
     -------
     bool
-        True if array is a CuPy array
+        True if array is a CuPy array or a cupyx sparse matrix
     """
     try:
         import cupy as cp
-
-        return isinstance(x, cp.ndarray)
     except ImportError:
         return False
+    return isinstance(x, cp.ndarray) or _is_cupy_sparse(x)
 
 
 def to_gpu(
@@ -187,6 +194,10 @@ def to_cpu(
     >>> type(x_cpu)
     <class 'numpy.ndarray'>
     """
+    if _is_cupy_sparse(x):
+        # cupyx sparse -> scipy sparse (np.asarray would give a 0-d object array)
+        out = x.get()
+        return out.astype(dtype) if dtype is not None else out
     if is_gpu_array(x):
         import cupy as cp
 

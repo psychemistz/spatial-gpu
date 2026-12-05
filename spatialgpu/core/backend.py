@@ -20,8 +20,6 @@ class BackendType(Enum):
 
     CPU = auto()
     CUDA = auto()
-    # Future: ROCm support
-    # ROCM = auto()
 
 
 @dataclass
@@ -191,7 +189,13 @@ class Backend:
 
         self._device_id = value
         cp.cuda.Device(value).use()
+        # _detect_gpu() selects CUDA on success; keep the user's backend choice
+        # (a set_backend("cpu") must survive a device change), and fall back to
+        # CPU if the refresh no longer finds a GPU.
+        previous = self._backend_type
         self._detect_gpu()  # Refresh device info
+        if not self._gpu_available or previous == BackendType.CPU:
+            self._backend_type = BackendType.CPU
 
     def set_backend(self, backend: Literal["cpu", "cuda", "gpu", "auto"]) -> None:
         """

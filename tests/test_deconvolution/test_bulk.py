@@ -16,6 +16,8 @@ from spatialgpu.deconvolution import (
     deconvolution_bulk,
     deconvolution_matched_scrnaseq,
 )
+from tests._gpu import gpu_available as _gpu_available  # noqa: F401
+from tests._gpu import skipno_gpu
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -238,19 +240,6 @@ class TestBulkWrapperSparse:
 # ---------------------------------------------------------------------------
 # GPU vs CPU equivalence
 # ---------------------------------------------------------------------------
-
-
-def _gpu_available():
-    try:
-        import cupy as cp
-
-        cp.cuda.runtime.getDeviceCount()
-        return True
-    except Exception:
-        return False
-
-
-skipno_gpu = pytest.mark.skipif(not _gpu_available(), reason="No GPU available")
 
 
 @skipno_gpu

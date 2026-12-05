@@ -179,6 +179,14 @@ class BaseSegmentationModel(ABC):
         """
         from spatialgpu.segmentation.utils import merge_tiled_masks
 
+        # The tile stride is tile_size - overlap: it must be positive, otherwise
+        # range() raises (stride 0) or yields no tiles (an all-zero mask).
+        if not 0 <= overlap < tile_size:
+            raise ValueError(
+                f"overlap must satisfy 0 <= overlap < tile_size; got "
+                f"overlap={overlap}, tile_size={tile_size}."
+            )
+
         h, w = image.shape[:2]
 
         # Compute tile positions
@@ -384,11 +392,8 @@ class CellSegmenter:
 
         iterator = range(0, len(images), batch_size)
         if show_progress:
-            iterator = tqdm(
-                list(iterator),
-                desc="Segmenting batches",
-                total=len(images) // batch_size + 1,
-            )
+            # tqdm takes the total (number of batches) from the list
+            iterator = tqdm(list(iterator), desc="Segmenting batches")
 
         for i in iterator:
             batch = images[i : i + batch_size]
@@ -447,7 +452,7 @@ def segment_cells(
 
     if tile_size is not None:
         return segmenter.segment_tiled(
-            image, tile_size=tile_size, diameter=diameter, **kwargs
+            image, tile_size=tile_size, diameter=diameter, channels=channels, **kwargs
         )
 
     return segmenter.segment(image, diameter=diameter, channels=channels, **kwargs)

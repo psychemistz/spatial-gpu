@@ -865,59 +865,22 @@ def combine_interface(
 # ---------------------------------------------------------------------------
 
 
-def distance_to_interface(
+def _interface_distance_test(
     adata: ad.AnnData,
-    cell_type_pair: list[str] | tuple[str, str],
-    n_permutation: int = 1000,
-) -> ad.AnnData:
-    """Distance from interaction spots to nearest tumor border.
+    cell_type_pair: list[str],
+    n_permutation: int,
+) -> dict | None:
+    """Permutation test of the distance from co-located spots to the border.
 
-    Equivalent to SpaCET.distance.to.interface() in R.
-
-    Computes the mean Euclidean distance from "Both" interaction spots
-    (in Stroma) to the nearest Interface spot, then tests significance
-    via permutation (sampling single-type spots from Stroma).
-
-    Parameters
-    ----------
-    adata : AnnData
-        Must have interface and cell-type pair interaction results.
-    cell_type_pair : list or tuple of 2 strings
-        The two cell types.
-    n_permutation : int
-        Number of permutations for significance testing.
-
-    Returns
-    -------
-    AnnData with results in
-        adata.uns['spacet']['CCI']['distance_to_interface'][pair_key] : dict
-            Keys: 'd_observed', 'd_permuted', 'pvalue'.
+    Shared by distance_to_interface (which stores the result) and
+    visualize_distance_to_interface (which plots it), so both report the
+    same distribution and P. ``cell_type_pair`` must be sorted. Returns
+    None when there are no "Both", border or single-type spots.
     """
-    if len(cell_type_pair) != 2:
-        raise ValueError("Please input a pair of cell-types.")
-
     spacet = adata.uns[UNS_SPACET]
     res_deconv: pd.DataFrame = spacet[KEY_DECONV][KEY_PROPMAT]
     cci = _ensure_cci(adata)
-
-    cell_type_pair = sorted(cell_type_pair)
-    ct1, ct2 = cell_type_pair
-    pair_key = f"{ct1}_{ct2}"
-
-    test_res = cci[KEY_INTERACTION][KEY_TESTRES]
-    if not test_res.loc[pair_key, "Interaction"]:
-        if pd.isna(test_res.loc[pair_key].get("groupCompare_pv", np.nan)):
-            logger.info(
-                "The colocalization analysis is not significant for the "
-                "current cell-type pair."
-            )
-        else:
-            logger.info(
-                "Based on colocalization analysis and L-R enrichment "
-                "analysis, the intercellular interaction is not significant "
-                "for the current cell-type pair."
-            )
-        return adata
+    pair_key = f"{cell_type_pair[0]}_{cell_type_pair[1]}"
 
     interface_df = cci[KEY_INTERFACE]
     spot_names = list(res_deconv.columns)
@@ -945,7 +908,7 @@ def distance_to_interface(
 
     if len(both_spots) == 0 or len(spot_border) == 0:
         logger.info("No interaction spots or border spots found.")
-        return adata
+        return None
 
     # Compute distances using array coordinates from spot IDs
     def _spot_to_coords(spot: str) -> tuple[float, float]:
@@ -990,7 +953,7 @@ def distance_to_interface(
     # Pre-compute distances from all single-type spots to border
     if len(single_spots) == 0:
         logger.info("No single-type spots found for permutation test.")
-        return adata
+        return None
 
     single_coords = np.array([_spot_to_coords(s) for s in single_spots])
 
@@ -1013,6 +976,70 @@ def distance_to_interface(
         d_permuted[i] = np.mean(single_min_dists[sampled_idx])
 
     pvalue = (np.sum(d_permuted <= d_observed) + 1) / (n_permutation + 1)
+
+    return {"d_observed": d_observed, "d_permuted": d_permuted, "pvalue": pvalue}
+
+
+def distance_to_interface(
+    adata: ad.AnnData,
+    cell_type_pair: list[str] | tuple[str, str],
+    n_permutation: int = 1000,
+) -> ad.AnnData:
+    """Distance from interaction spots to nearest tumor border.
+
+    Equivalent to SpaCET.distance.to.interface() in R.
+
+    Computes the mean Euclidean distance from "Both" interaction spots
+    (in Stroma) to the nearest Interface spot, then tests significance
+    via permutation (sampling single-type spots from Stroma).
+
+    Parameters
+    ----------
+    adata : AnnData
+        Must have interface and cell-type pair interaction results.
+    cell_type_pair : list or tuple of 2 strings
+        The two cell types.
+    n_permutation : int
+        Number of permutations for significance testing.
+
+    Returns
+    -------
+    AnnData with results in
+        adata.uns['spacet']['CCI']['distance_to_interface'][pair_key] : dict
+            Keys: 'd_observed', 'd_permuted', 'pvalue'.
+    """
+    if len(cell_type_pair) != 2:
+        raise ValueError("Please input a pair of cell-types.")
+
+    cci = _ensure_cci(adata)
+
+    cell_type_pair = sorted(cell_type_pair)
+    ct1, ct2 = cell_type_pair
+    pair_key = f"{ct1}_{ct2}"
+
+    test_res = cci[KEY_INTERACTION][KEY_TESTRES]
+    if not test_res.loc[pair_key, "Interaction"]:
+        if pd.isna(test_res.loc[pair_key].get("groupCompare_pv", np.nan)):
+            logger.info(
+                "The colocalization analysis is not significant for the "
+                "current cell-type pair."
+            )
+        else:
+            logger.info(
+                "Based on colocalization analysis and L-R enrichment "
+                "analysis, the intercellular interaction is not significant "
+                "for the current cell-type pair."
+            )
+        return adata
+
+    result = _interface_distance_test(adata, cell_type_pair, n_permutation)
+    if result is None:
+        return adata
+    d_observed, d_permuted, pvalue = (
+        result["d_observed"],
+        result["d_permuted"],
+        result["pvalue"],
+    )
 
     logger.info(
         f"Distance to interface: d={d_observed:.3f}, "

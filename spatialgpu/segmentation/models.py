@@ -89,6 +89,12 @@ class CellposeModel(BaseSegmentationModel):
                     "Cellpose not installed. Install with: "
                     "pip install spatial-gpu[segmentation]"
                 ) from None
+            if not hasattr(models, "Cellpose"):
+                # cellpose 4 removed models.Cellpose (and eval returns 3 values)
+                raise ImportError(
+                    "cellpose>=4 is not supported; install 'cellpose<4' "
+                    "(pip install spatial-gpu[segmentation])"
+                )
 
             self._model = models.Cellpose(
                 model_type=self.model_type,
@@ -133,10 +139,7 @@ class CellposeModel(BaseSegmentationModel):
 
         # Handle channel specification
         if channels is None:
-            if image.ndim == 2:
-                channels = [0, 0]  # Grayscale
-            else:
-                channels = [0, 0]  # Use first channel
+            channels = [0, 0]  # Grayscale, or the first channel
 
         # Run Cellpose
         masks, flows, styles, diams = model.eval(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 from spatialgpu.deconvolution.reference import (
     get_cancer_signature,
@@ -128,3 +129,26 @@ class TestGMT:
         write_gmt(original, path)
         loaded = read_gmt(path)
         assert loaded == original
+
+
+def test_missing_signature_file_raises(monkeypatch, tmp_path):
+    """L4: a signature listed in the index but missing on disk used to be skipped."""
+    import json
+    import shutil
+
+    from spatialgpu.deconvolution import reference
+
+    src = reference._DATA_DIR
+    index = json.loads((src / "cancerDictionary_index.json").read_text())
+    (tmp_path / "cancerDictionary_index.json").write_text(json.dumps(index))
+    for f in src.glob("cancerDict_*.csv"):
+        shutil.copy(f, tmp_path / f.name)
+    missing = next(tmp_path.glob("cancerDict_CNA_*.csv"))
+    missing.unlink()
+    monkeypatch.setattr(reference, "_DATA_DIR", tmp_path)
+    reference.load_cancer_dictionary.cache_clear()
+    try:
+        with pytest.raises(FileNotFoundError, match=missing.name):
+            reference.load_cancer_dictionary()
+    finally:
+        reference.load_cancer_dictionary.cache_clear()

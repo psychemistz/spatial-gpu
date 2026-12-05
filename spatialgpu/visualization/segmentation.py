@@ -122,7 +122,7 @@ def segmentation_overlay(
     ax.set_title(f"Segmentation ({n_cells} cells)")
 
     if save:
-        plt.savefig(save, dpi=150, bbox_inches="tight")
+        ax.figure.savefig(save, dpi=150, bbox_inches="tight")
 
     return ax
 
@@ -188,7 +188,7 @@ def show_masks(
     ax.set_title(f"Cell masks ({n_cells} cells)")
 
     if save:
-        plt.savefig(save, dpi=150, bbox_inches="tight")
+        ax.figure.savefig(save, dpi=150, bbox_inches="tight")
 
     return ax
 
@@ -266,7 +266,7 @@ def show_boundaries(
     ax.set_title(f"Cell boundaries ({n_cells} cells)")
 
     if save:
-        plt.savefig(save, dpi=150, bbox_inches="tight")
+        ax.figure.savefig(save, dpi=150, bbox_inches="tight")
 
     return ax
 
@@ -329,6 +329,6 @@ def compare_segmentations(
     plt.tight_layout()
 
     if save:
-        plt.savefig(save, dpi=150, bbox_inches="tight")
+        fig.savefig(save, dpi=150, bbox_inches="tight")
 
     return fig

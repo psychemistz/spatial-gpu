@@ -34,6 +34,7 @@ from spatialgpu.deconvolution.visualization_secact import (
     visualize_secact_lollipop,
     visualize_secact_velocity,
 )
+from tests._gpu import skipno_gpu
 
 
 @pytest.fixture
@@ -383,6 +384,40 @@ class TestSurvivalData:
         assert len(result["high"]) + len(result["low"]) == 50
 
 
+class TestPatternGenesBounds:
+    """M9: pattern numbers are 1-based; out-of-range n must raise."""
+
+    @pytest.mark.parametrize("n", [0, -1, 3])
+    def test_out_of_range_raises(self, mock_adata_secact, n):
+        W = pd.DataFrame(
+            [[0.5, 0.1], [0.2, 0.8], [0.7, 0.3]],
+            index=["TGFB1", "IL6", "VEGFA"],
+            columns=["1", "2"],
+        )
+        mock_adata_secact.uns["spacet"]["SecAct_output"]["pattern"] = {"weight_W": W}
+        with pytest.raises(ValueError, match="between 1 and 2"):
+            secact_pattern_genes(mock_adata_secact, n=n)
+
+
+class TestSurvivalDataMissing:
+    """M4: samples with NaN activity are in neither group (like coxph's dropna)."""
+
+    @pytest.mark.parametrize("cutoff", ["median", "tertile"])
+    def test_nan_sample_excluded(self, cutoff):
+        pytest.importorskip("lifelines")
+        rng = np.random.default_rng(1)
+        samples = [f"S{i}" for i in range(30)]
+        activity = pd.DataFrame(rng.normal(size=(1, 30)), index=["P1"], columns=samples)
+        activity.loc["P1", "S0"] = np.nan
+        survival = pd.DataFrame(
+            {"Time": rng.uniform(1, 100, 30), "Event": rng.choice([0, 1], 30)},
+            index=samples,
+        )
+        res = secact_survival_data(activity, survival, protein="P1", cutoff=cutoff)
+        assert "S0" not in res["high"].index
+        assert "S0" not in res["low"].index
+
+
 class TestSecActVisualization:
     def test_heatmap(self, mock_ccc_adata):
         fig = visualize_secact_heatmap(mock_ccc_adata)
@@ -436,6 +471,251 @@ class TestSecActVisualization:
         assert isinstance(fig, plt.Figure)
         plt.close(fig)
 
+    def test_velocity_arrow_color(self, mock_adata_secact):
+        """M6: arrow_color is applied to the arrow markers."""
+        from matplotlib.colors import to_rgba
+
+        secact_signaling_velocity(
+            mock_adata_secact, gene="TGFB1", signal_mode="receiving"
+        )
+        fig = visualize_secact_velocity(
+            mock_adata_secact, gene="TGFB1", arrow_color="red"
+        )
+        from matplotlib.collections import PathCollection
+
+        # Arrows are single-point scatters (the colorbar mesh is not a scatter)
+        markers = [
+            pc
+            for ax in fig.axes
+            for pc in ax.collections
+            if isinstance(pc, PathCollection) and len(pc.get_offsets()) == 1
+        ]
+        assert markers, "no arrow markers drawn"
+        red = to_rgba("red")
+        assert all(np.allclose(pc.get_facecolor()[0][:3], red[:3]) for pc in markers)
+        plt.close(fig)
+
     def test_velocity_no_data(self, mock_adata_secact):
         with pytest.raises(ValueError, match="No velocity data"):
             visualize_secact_velocity(mock_adata_secact, gene="NONEXISTENT")
+
+
+class TestSpCorrelationFilter:
+    """H4: the vectorized (GPU) Spearman filter must match scipy + BH."""
+
+    @staticmethod
+    def _data():
+        rng = np.random.default_rng(0)
+        spots = [f"s{i}" for i in range(80)]
+        genes = [f"P{i}" for i in range(40)]
+        act = pd.DataFrame(rng.normal(size=(40, 80)), index=genes, columns=spots)
+        act.iloc[:15] = 0.0  # all-negative z-scores clipped to 0 -> constant rows
+        expr = act * 0.5 + rng.normal(size=(40, 80))
+        expr = expr.drop(index=["P39"])  # a protein with no expression row
+        return act.clip(lower=0), expr
+
+    def test_vectorized_matches_scipy(self):
+        from spatialgpu.deconvolution.secact import _sp_correlation_filter
+
+        act, expr = self._data()
+        exact = _sp_correlation_filter(act, expr, vectorized=False, xp=np)
+        fast = _sp_correlation_filter(act, expr, vectorized=True, xp=np)
+        assert list(fast.index) == list(exact.index) == list(act.index)
+        assert exact.loc["P0":"P14", "r"].isna().all()  # constant -> NaN, not in BH
+        pd.testing.assert_series_equal(fast["r"], exact["r"], rtol=1e-9, atol=1e-12)
+        pd.testing.assert_series_equal(
+            fast["padj"], exact["padj"], rtol=1e-6, atol=1e-12
+        )
+
+    @pytest.mark.skipif(
+        not __import__("importlib").util.find_spec("cupy"), reason="CuPy not installed"
+    )
+    def test_cupy_matches_scipy(self):
+        try:
+            import cupy as cp
+
+            cp.cuda.runtime.getDeviceCount()
+        except Exception:
+            pytest.skip("No GPU")
+        from spatialgpu.deconvolution.secact import _sp_correlation_filter
+
+        act, expr = self._data()
+        exact = _sp_correlation_filter(act, expr, vectorized=False, xp=np)
+        fast = _sp_correlation_filter(act, expr, vectorized=True, xp=cp)
+        pd.testing.assert_series_equal(fast["r"], exact["r"], rtol=1e-9, atol=1e-12)
+        pd.testing.assert_series_equal(
+            fast["padj"], exact["padj"], rtol=1e-6, atol=1e-12
+        )
+
+
+class TestSignalingPatternsRecovered:
+    """M26: a planted two-pattern signal is recovered (test_basic cannot fail)."""
+
+    @staticmethod
+    def _planted_adata(seed=0):
+        import anndata as ad
+        from scipy.sparse import csr_matrix
+
+        rng = np.random.default_rng(seed)
+        # Regular grid like Visium: the neighbour aggregation sums (it is not
+        # row-normalised), so uneven random density would dominate the signal
+        gx, gy = np.meshgrid(np.arange(20) * 50.0, np.arange(20) * 50.0)
+        x, y = gx.ravel(), gy.ravel()
+        n = len(x)
+        f_a, f_b = x / x.max(), y / y.max()  # two smooth spatial fields
+        prot_a, prot_b = ["PA1", "PA2", "PA3"], ["PB1", "PB2", "PB3"]
+        noise_p = [f"PN{i}" for i in range(4)]
+        genes = prot_a + prot_b + noise_p + [f"G{i}" for i in range(40)]
+        lam = np.full((n, len(genes)), 5.0)
+        for j, g in enumerate(genes):
+            if g in prot_a:
+                lam[:, j] = 2 + 40 * f_a
+            elif g in prot_b:
+                lam[:, j] = 2 + 40 * f_b
+        X = rng.poisson(lam).astype(float)
+        spots = [f"s{i}" for i in range(n)]
+        adata = ad.AnnData(
+            X=csr_matrix(X),
+            obs=pd.DataFrame({"coordinate_x_um": x, "coordinate_y_um": y}, index=spots),
+            var=pd.DataFrame(index=genes),
+        )
+        proteins = prot_a + prot_b + noise_p
+        z = np.vstack(
+            [3 * f_a + rng.normal(0, 0.3, n) for _ in prot_a]
+            + [3 * f_b + rng.normal(0, 0.3, n) for _ in prot_b]
+            + [rng.normal(0, 1, n) for _ in noise_p]
+        )
+        zscore = pd.DataFrame(z, index=proteins, columns=spots)
+        adata.uns["spacet"] = {
+            "SecAct_output": {
+                "SecretedProteinActivity": {"zscore": zscore, "pvalue": zscore.abs()}
+            }
+        }
+        return adata, prot_a, prot_b
+
+    def test_planted_patterns(self):
+        adata, prot_a, prot_b = self._planted_adata()
+        secact_signaling_patterns(adata, k=2, seed=0)
+        W = adata.uns["spacet"]["SecAct_output"]["pattern"]["weight_W"]
+        assert set(prot_a + prot_b) <= set(W.index)  # planted proteins kept
+        top = W.idxmax(axis=1)
+        assert top[prot_a].nunique() == 1 and top[prot_b].nunique() == 1
+        assert top[prot_a].iloc[0] != top[prot_b].iloc[0]  # two distinct patterns
+
+
+class TestVelocityUnchanged:
+    """M7: velocity outputs pinned before the sparse rewrite."""
+
+    def test_outputs_match_golden(self):
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from _velocity_golden import compute
+
+        golden = np.load(
+            Path(__file__).resolve().parents[1] / "data" / "velocity_golden.npz"
+        )
+        got = compute()
+        assert sorted(got) == sorted(k for k in golden.files if k != "base_commit")
+        for key, val in got.items():
+            assert val.shape == golden[key].shape, key
+            assert len(val) > 0, key
+            np.testing.assert_allclose(
+                val, golden[key], rtol=1e-12, atol=0, err_msg=key
+            )
+
+    @skipno_gpu
+    def test_gpu_matches_cpu(self):
+        """The GPU branch of _build_weighted_matrix gives the CPU arrows."""
+        import sys
+        from pathlib import Path
+
+        import spatialgpu as sp
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from _velocity_golden import velocity_adata
+
+        out = {}
+        try:
+            for backend in ("cpu", "gpu"):
+                sp.set_backend(backend)
+                assert sp.get_backend().is_gpu_active == (backend == "gpu")
+                out[backend] = secact_signaling_velocity(
+                    velocity_adata(), gene="TGFB1", signal_mode="sending"
+                )["arrows"]
+        finally:
+            sp.set_backend("auto")
+        assert len(out["cpu"]) > 0
+        pd.testing.assert_frame_equal(out["gpu"], out["cpu"], rtol=1e-12, atol=0)
+
+    def test_no_dense_expression_or_weights(self, monkeypatch):
+        """Velocity reads one gene row and keeps the n x n weights sparse."""
+        import sys
+        from pathlib import Path
+
+        from scipy import sparse
+
+        import spatialgpu.deconvolution.secact as secact
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from _velocity_golden import velocity_adata
+
+        def refuse(*a, **k):
+            raise AssertionError("densified the full expression matrix")
+
+        monkeypatch.setattr(secact, "_get_expression_matrix", refuse)
+        built = []
+        orig = secact._build_weighted_matrix
+        monkeypatch.setattr(
+            secact,
+            "_build_weighted_matrix",
+            lambda *a, **k: built.append(orig(*a, **k)) or built[-1],
+        )
+        r = secact.secact_signaling_velocity(velocity_adata(), gene="TGFB1")
+        assert len(r["arrows"]) > 0
+        assert built and all(sparse.issparse(w) for w in built)
+        r = secact.secact_signaling_velocity_scst(
+            velocity_adata(), "A", "TGFB1", "B", "cell_type", radius=120
+        )
+        assert len(r["arrows"]) > 0
+
+
+class TestSmallDefects:
+    """L4: stale CCC filter and mislabelled velocity plots."""
+
+    @staticmethod
+    def _ccc_adata():
+        adata = TestSignalingPatternsRecovered._planted_adata()[0]
+        x = adata.obs["coordinate_x_um"]
+        adata.obs["cell_type"] = np.where(x > np.median(x), "A", "B")
+        return adata
+
+    def test_ccc_filter_recomputed_for_new_radius(self):
+        adata = self._ccc_adata()
+        secact_spatial_ccc(adata, cell_type_col="cell_type", radius=200)
+        secact_spatial_ccc(adata, cell_type_col="cell_type", radius=600)
+        fresh = self._ccc_adata()
+        secact_spatial_ccc(fresh, cell_type_col="cell_type", radius=600)
+        out = adata.uns["spacet"]["SecAct_output"]
+        ref = fresh.uns["spacet"]["SecAct_output"]
+        pd.testing.assert_frame_equal(out["ccc_SP"], ref["ccc_SP"])
+        pd.testing.assert_frame_equal(
+            out["SecretedProteinCCC"], ref["SecretedProteinCCC"]
+        )
+
+    def test_velocity_plot_warns_on_mode_mismatch(self, mock_adata_secact):
+        secact_signaling_velocity(
+            mock_adata_secact, gene="TGFB1", signal_mode="sending"
+        )
+        with pytest.warns(UserWarning, match="computed with signal_mode='sending'"):
+            fig = visualize_secact_velocity(
+                mock_adata_secact, gene="TGFB1", signal_mode="receiving", dpi=50
+            )
+        plt.close(fig)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            fig = visualize_secact_velocity(
+                mock_adata_secact, gene="TGFB1", signal_mode="sending", dpi=50
+            )
+        plt.close(fig)

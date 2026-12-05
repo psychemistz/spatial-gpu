@@ -4,6 +4,8 @@ import numpy as np
 import pytest
 from scipy import sparse
 
+from tests._gpu import gpu_available as _gpu_available  # noqa: F401
+
 # Skip if dependencies not available
 pytest.importorskip("anndata")
 pytest.importorskip("scanpy")
@@ -245,16 +247,6 @@ class TestInteractionMatrix:
         assert interaction.shape == (4, 4)
 
 
-def _gpu_available():
-    try:
-        import cupy as cp
-
-        cp.cuda.runtime.getDeviceCount()
-        return True
-    except Exception:
-        return False
-
-
 @pytest.mark.parametrize(
     "backend",
     [
@@ -417,3 +409,184 @@ class TestCoOccurrenceMatchesSquidpy:
         assert data["occ"].shape == (3, 3, 8) and len(data["interval"]) == 9
         sp.viz.co_occurrence_plot(adata, cluster_key="cluster")
         plt.close("all")
+
+
+class TestCosineTransform:
+    """H7: transform="cosine" = squidpy's cosine similarity of adjacency rows."""
+
+    @staticmethod
+    def _adata(offset=0.0):
+        import anndata as ad
+        import pandas as pd
+
+        rng = np.random.default_rng(0)
+        a = ad.AnnData(
+            X=np.zeros((60, 1)), obs=pd.DataFrame(index=[f"c{i}" for i in range(60)])
+        )
+        a.obsm["spatial"] = rng.uniform(0, 100, (60, 2)) + offset
+        return a
+
+    def test_matches_squidpy_definition(self):
+        from squidpy.gr._build import _transform_a_cosine
+
+        import spatialgpu as sp
+
+        plain = self._adata()
+        sp.graph.spatial_neighbors(plain, n_neighbors=6)
+        cos = self._adata()
+        sp.graph.spatial_neighbors(cos, n_neighbors=6, transform="cosine")
+        expected = _transform_a_cosine(plain.obsp["spatial_connectivities"])
+        got = cos.obsp["spatial_connectivities"]
+        np.testing.assert_allclose(got.toarray(), expected.toarray(), atol=1e-12)
+
+    def test_translation_invariant(self):
+        import spatialgpu as sp
+
+        a, b = self._adata(), self._adata(offset=1000.0)
+        sp.graph.spatial_neighbors(a, n_neighbors=6, transform="cosine")
+        sp.graph.spatial_neighbors(b, n_neighbors=6, transform="cosine")
+        np.testing.assert_allclose(
+            a.obsp["spatial_connectivities"].toarray(),
+            b.obsp["spatial_connectivities"].toarray(),
+            atol=1e-12,
+        )
+
+
+class TestRadiusGraphGpuLogic:
+    """H6: the GPU radius graph (run on NumPy) must equal the CPU graph."""
+
+    @staticmethod
+    def _coords():
+        rng = np.random.default_rng(0)
+        pts = rng.uniform(5000, 12000, (1500, 2))  # Xenium-scale coordinates
+        pts[1] = pts[0]  # a coincident pair of distinct cells
+        return pts
+
+    @pytest.mark.parametrize(
+        "xp_name",
+        [
+            "numpy",
+            pytest.param(
+                "cupy", marks=pytest.mark.skipif(not _gpu_available(), reason="No GPU")
+            ),
+        ],
+    )
+    def test_matches_cpu_at_large_coordinates(self, xp_name):
+        import importlib
+
+        from spatialgpu.graph.neighbors import _radius_graph_cpu, _radius_graph_gpu
+
+        xp = importlib.import_module(xp_name)
+        pts = self._coords()
+        conn_cpu, dist_cpu = _radius_graph_cpu(pts, radius=150.0)
+        conn, dist = _radius_graph_gpu(pts, radius=150.0, xp=xp)
+        assert conn.diagonal().sum() == 0
+        assert (conn != conn_cpu).nnz == 0
+        assert dist.nnz == dist_cpu.nnz
+        assert abs(dist - dist_cpu).max() < 1e-9
+
+
+class TestNhoodCounts:
+    """H10: counts are exact integers and independent of the sparse format."""
+
+    @staticmethod
+    def _adata_with_graph():
+        import anndata as ad
+        import pandas as pd
+
+        rng = np.random.default_rng(0)
+        n = 200
+        a = ad.AnnData(
+            X=np.zeros((n, 1)), obs=pd.DataFrame(index=[f"c{i}" for i in range(n)])
+        )
+        a.obs["cluster"] = pd.Categorical(rng.choice(["A", "B", "C"], n))
+        a.obsm["spatial"] = rng.uniform(0, 100, (n, 2))
+        return a
+
+    def test_counts_equal_across_sparse_formats(self):
+        import spatialgpu as sp
+
+        base = self._adata_with_graph()
+        sp.graph.spatial_neighbors(base, n_neighbors=6)
+        csr = sparse.csr_matrix(base.obsp["spatial_connectivities"])
+        explicit_zero = csr.copy()
+        explicit_zero.data = explicit_zero.data.copy()
+        explicit_zero.data[:5] = 0.0  # stored zeros are not edges
+
+        results = {}
+        for name, adj in {
+            "csr": csr,
+            "csc": csr.tocsc(),
+        }.items():
+            base.obsp["spatial_connectivities"] = adj
+            _, count = sp.graph.nhood_enrichment(
+                base, "cluster", n_perms=3, seed=0, copy=True, show_progress=False
+            )
+            results[name] = count
+        assert np.issubdtype(results["csr"].dtype, np.integer)
+        np.testing.assert_array_equal(results["csc"], results["csr"])
+        assert results["csr"].sum() == csr.nnz
+
+        base.obsp["spatial_connectivities"] = explicit_zero
+        _, count = sp.graph.nhood_enrichment(
+            base, "cluster", n_perms=3, seed=0, copy=True, show_progress=False
+        )
+        assert count.sum() == csr.nnz - 5
+
+
+def test_betweenness_reproducible_on_large_graph():
+    """M14: betweenness samples k=1000 nodes above 1000 cells; must be seeded."""
+    import anndata as ad
+    import pandas as pd
+
+    import spatialgpu as sp
+
+    rng = np.random.default_rng(0)
+    n = 1100
+    a = ad.AnnData(
+        X=np.zeros((n, 1)), obs=pd.DataFrame(index=[f"c{i}" for i in range(n)])
+    )
+    a.obs["cluster"] = pd.Categorical(rng.choice(["A", "B"], n))
+    a.obsm["spatial"] = rng.uniform(0, 300, (n, 2))
+    sp.graph.spatial_neighbors(a, n_neighbors=6)
+    r1 = sp.graph.centrality_scores(
+        a, "cluster", score_types=("betweenness",), copy=True
+    )
+    r2 = sp.graph.centrality_scores(
+        a, "cluster", score_types=("betweenness",), copy=True
+    )
+    np.testing.assert_array_equal(r1["betweenness"], r2["betweenness"])
+
+
+def test_ripley_small_categories_give_nan_with_warning():
+    """M15: an empty or single-cell category must not crash ripley."""
+    import anndata as ad
+    import pandas as pd
+
+    import spatialgpu as sp
+
+    rng = np.random.default_rng(0)
+    n = 80
+    a = ad.AnnData(
+        X=np.zeros((n, 1)), obs=pd.DataFrame(index=[f"c{i}" for i in range(n)])
+    )
+    labels = np.array(["A"] * 79 + ["Solo"])
+    a.obs["cluster"] = pd.Categorical(labels, categories=["A", "Solo", "Empty"])
+    a.obsm["spatial"] = rng.uniform(0, 100, (n, 2))
+    with pytest.warns(UserWarning, match="fewer than 2"):
+        out = sp.graph.ripley(
+            a,
+            cluster_key="cluster",
+            mode="L",
+            n_simulations=3,
+            n_radii=5,
+            seed=0,
+            copy=True,
+            show_progress=False,
+        )
+    stats = out["stats"]
+    assert set(stats) == {"A", "Solo", "Empty"}
+    assert np.isfinite(stats["A"]["observed"]).all()
+    for cat in ("Solo", "Empty"):
+        assert np.isnan(stats[cat]["observed"]).all()
+        assert len(stats[cat]["observed"]) == 5

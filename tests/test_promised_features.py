@@ -29,20 +29,10 @@ pytest.importorskip("scanpy")
 sys.path.insert(0, str(Path(__file__).parent))
 from _synthetic_visium import make_counts, make_truth, write_visium_dir  # noqa: E402
 
+from tests._gpu import gpu_available as _gpu_available  # noqa: F401
+from tests._gpu import skipno_gpu
+
 REPO = Path(__file__).resolve().parents[1]
-
-
-def _gpu_available():
-    try:
-        import cupy as cp
-
-        cp.cuda.runtime.getDeviceCount()
-        return True
-    except Exception:
-        return False
-
-
-skipno_gpu = pytest.mark.skipif(not _gpu_available(), reason="No GPU available")
 
 
 @pytest.fixture

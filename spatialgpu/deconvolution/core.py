@@ -9,7 +9,9 @@ Reference: Ru et al., Nature Communications 14, 568 (2023)
 
 from __future__ import annotations
 
+import copy
 import logging
+import warnings
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -36,6 +38,7 @@ from spatialgpu.deconvolution.reference import (
     get_cancer_signature,
     load_comb_ref,
     load_ref_normal_lihc,
+    signature_candidates,
 )
 
 if TYPE_CHECKING:
@@ -49,6 +52,16 @@ LARGE_DATASET_THRESHOLD = 20000
 
 # Number of spots per chunk for large-dataset processing
 CHUNK_SIZE = 5000
+
+# Slack kept below the remaining (non-malignant / parent) fraction: the sum
+# of the solved fractions is at most theta_sum = remaining - THETA_SUM_SLACK
+# and at least remaining - PP_MIN_SLACK (as in R's SpaCET)
+THETA_SUM_SLACK = 1e-5
+PP_MIN_SLACK = 2e-5
+
+# Spots whose theta_sum is at most this are not solved: the fraction is split
+# evenly across the cell types (see _degenerate_props)
+DEGENERATE_THETA_SUM = 0.01
 
 
 # ---------------------------------------------------------------------------
@@ -96,7 +109,7 @@ def deconvolution(
         adata.obsm['spacet_propMat'] : cell fraction matrix (spots x cell_types)
         adata.uns['spacet'] : dict with malRes, Ref, etc.
     """
-    prop_mat, mal_res = _deconvolution_python(
+    prop_mat, mal_res, ref = _deconvolution_python(
         adata, cancer_type, signature_type, adjacent_normal, n_jobs, solver=solver
     )
 
@@ -110,12 +123,11 @@ def deconvolution(
         KEY_PROPMAT_COLS: list(prop_mat.index),
     }
 
-    # Always store combined reference for downstream CCI analysis
-    try:
-        comb_ref = load_comb_ref()
-        adata.uns[UNS_SPACET][KEY_DECONV][KEY_REF] = comb_ref
-    except Exception:
-        logger.warning("Could not load combined reference for CCI.")
+    # Store the reference actually used (e.g. with the normal-liver profiles
+    # for LIHC/CHOL) for deconvolution_malignant and CCI. Deep copy: the
+    # loaded reference is lru_cached, so storing it would let in-place edits
+    # of adata.uns change every later run in the process.
+    adata.uns[UNS_SPACET][KEY_DECONV][KEY_REF] = copy.deepcopy(ref)
 
     return adata
 
@@ -127,8 +139,8 @@ def _deconvolution_python(
     adjacent_normal: bool = False,
     n_jobs: int = 1,
     solver: str = "auto",
-) -> tuple[pd.DataFrame, dict]:
-    """Python fallback for full deconvolution pipeline."""
+) -> tuple[pd.DataFrame, dict, dict]:
+    """Full deconvolution pipeline; returns (propMat, malRes, reference used)."""
     counts = _get_counts_genes_by_spots(adata)
     gene_names = np.array(adata.var_names)
     spot_names = np.array(adata.obs_names)
@@ -201,7 +213,7 @@ def _deconvolution_python(
             prop_mats.append(prop_sub)
         prop_mat = pd.concat(prop_mats, axis=1)
 
-    return prop_mat, mal_res
+    return prop_mat, mal_res, ref
 
 
 # ---------------------------------------------------------------------------
@@ -430,16 +442,7 @@ def _infer_mal_small(
     sig_ct_used = None
 
     if signature_type is None:
-        if cancer_type == "PANCAN":
-            comb_list = [("expr", "PANCAN")]
-        else:
-            comb_list = [
-                ("CNA", cancer_type),
-                ("expr", cancer_type),
-                ("expr", "PANCAN"),
-            ]
-
-        for cna_expr, ct in comb_list:
+        for cna_expr, ct in signature_candidates(cancer_type):
             try:
                 _, sig = get_cancer_signature(ct, cna_expr)
             except ValueError:
@@ -505,7 +508,9 @@ def _infer_mal_small(
         )
 
     # Compute malignant reference (CPM of malignant spots)
-    spot_mal_idx = np.array([np.where(spot_names == s)[0][0] for s in spot_mal])
+    # First position of each name (as np.where(...)[0][0]), in one pass
+    first_pos = {s: i for i, s in reversed(list(enumerate(spot_names)))}
+    spot_mal_idx = np.array([first_pos[s] for s in spot_mal])
     mal_ref = _compute_mal_ref(counts, gene_names, spot_mal_idx)
 
     # Compute signature from centered expression of malignant spots
@@ -583,12 +588,7 @@ def _infer_mal_large(
 
     # Malignant reference from top spots
     top_idx = np.where(mal_prop >= 1.0)[0]
-    mal_counts = counts[:, top_idx]
-    mal_dense = to_dense_float64(mal_counts)
-    mal_col_sums = np.asarray(mal_dense.sum(axis=0)).ravel()
-    mal_cpm = mal_dense / mal_col_sums[np.newaxis, :] * 1e6
-    mal_ref = np.nanmean(mal_cpm, axis=1)
-    mal_ref = pd.Series(mal_ref, index=gene_names)
+    mal_ref = _compute_mal_ref(counts, gene_names, top_idx)
 
     mal_prop = pd.Series(mal_prop, index=spot_names)
 
@@ -725,9 +725,7 @@ def _remove_nan_spots(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Drop spots whose first gene is NaN, return filtered matrix and names."""
     nan_mask = ~np.isnan(ST_cpm[0, :])
-    return ST_cpm[:, nan_mask], (
-        spot_names[nan_mask] if isinstance(spot_names, np.ndarray) else spot_names
-    )
+    return ST_cpm[:, nan_mask], np.asarray(spot_names)[nan_mask]
 
 
 def _subtract_malignant_contribution(
@@ -872,14 +870,16 @@ def _run_level1_deconvolution(
 
     n_cell = ref_l1.shape[1]
     n_spot = mixture_l1.shape[1]
-    theta_sum = (1 - mal_prop_arr) - 1e-5
+    theta_sum = (1 - mal_prop_arr) - THETA_SUM_SLACK
 
     prop_l1 = _solve_constrained_batch(
         ref_l1,
         mixture_l1,
         n_cell,
         theta_sum,
-        pp_min_arr=(np.zeros(n_spot) if unidentifiable else (1 - mal_prop_arr - 2e-5)),
+        pp_min_arr=(
+            np.zeros(n_spot) if unidentifiable else (1 - mal_prop_arr - PP_MIN_SLACK)
+        ),
         pp_max_arr=1 - mal_prop_arr,
         n_jobs=n_jobs,
         solver=solver,
@@ -952,12 +952,12 @@ def _run_level2_sublineages(
         ref_l2 = ref_cpm[sig_idx_l2][:, ref_idx_l2]
 
         n_cell_l2 = ref_l2.shape[1]
-        theta_sum_l2 = prop_mat_l1.loc[cell_spe].values - 1e-5
+        theta_sum_l2 = prop_mat_l1.loc[cell_spe].values - THETA_SUM_SLACK
 
         if cell_spe == "Macrophage" and macrophage_other:
             pp_min_l2 = np.zeros(len(valid_spots))
         else:
-            pp_min_l2 = prop_mat_l1.loc[cell_spe].values - 2e-5
+            pp_min_l2 = prop_mat_l1.loc[cell_spe].values - PP_MIN_SLACK
 
         pp_max_l2 = prop_mat_l1.loc[cell_spe].values
 
@@ -1201,7 +1201,7 @@ def _solve_qp_exact(
 
     n_spots = B.shape[1]
     X = np.empty((n_cell, n_spots))
-    degenerate = theta_sum <= 0.01
+    degenerate = theta_sum <= DEGENERATE_THETA_SUM
     X[:, degenerate] = np.maximum(theta_sum[degenerate], 0) / n_cell
     todo = np.flatnonzero(~degenerate)
 
@@ -1225,6 +1225,11 @@ def _solve_qp_exact(
 
         X[:, idx] = (xp.asnumpy(x2) if xp is not np else x2).T
     return X
+
+
+def _degenerate_props(theta_sum: float, n_cell: int) -> np.ndarray:
+    """Even split of a (near-)zero theta_sum, used instead of solving."""
+    return np.full(n_cell, max(theta_sum, 0) / n_cell)
 
 
 def _qp_box_sum_ipm(Q, c, lo, hi, xp=np, n_iter=80, tol=1e-12):
@@ -1290,7 +1295,46 @@ def _qp_box_sum_ipm(Q, c, lo, hi, xp=np, n_iter=80, tol=1e-12):
         s = s + a * ds
         z = z + a * dz
 
+    # Same criterion as `done` above; one host sync after the loop
+    mu = (s * z).sum(axis=1) / m
+    done = (mu < tol) & (xp.abs(G(x) + s - h).max(axis=1) < 1e-10)
+    n_open = int((~done).sum())
+    if n_open:
+        warnings.warn(
+            f"_qp_box_sum_ipm: {n_open} of {n} problems did not converge in "
+            f"{n_iter} iterations",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return xp.maximum(x, 0.0)
+
+
+def _map_spots(
+    solve_single, n_spots: int, n_jobs: int, prefer: str = "processes"
+) -> list:
+    """Apply ``solve_single`` to every spot, optionally in parallel.
+
+    Spots are split into ``n_jobs`` contiguous blocks, one task per worker:
+    ``solve_single`` closes over the full mixture matrix, which joblib would
+    otherwise pickle for every task batch (n_jobs=4 was slower than 1).
+    ``prefer="threads"`` suits solvers that release the GIL (scipy nnls) and
+    avoids process start-up; pure-Python solvers need processes.
+    Results keep spot order.
+    """
+    if n_jobs == 1:
+        return [solve_single(i) for i in range(n_spots)]
+
+    from joblib import Parallel, delayed
+
+    blocks = [b for b in np.array_split(np.arange(n_spots), n_jobs) if len(b)]
+    per_block = Parallel(n_jobs=n_jobs, prefer=prefer)(
+        delayed(_solve_block)(solve_single, b) for b in blocks
+    )
+    return [r for block in per_block for r in block]
+
+
+def _solve_block(solve_single, idx) -> list:
+    return [solve_single(int(i)) for i in idx]
 
 
 def _solve_nnls(
@@ -1308,15 +1352,14 @@ def _solve_nnls(
     if backend.is_gpu_active:
         return _solve_nnls_gpu(A, B, n_cell, theta_sum, pp_max_arr)
 
-    from joblib import Parallel, delayed
     from scipy.optimize import nnls
 
     n_spots = B.shape[1]
 
     def solve_single(i: int) -> np.ndarray:
         ts = theta_sum[i]
-        if ts <= 0.01:
-            return np.full(n_cell, max(ts, 0) / n_cell)
+        if ts <= DEGENERATE_THETA_SUM:
+            return _degenerate_props(ts, n_cell)
 
         b = B[:, i]
         ppmax = float(pp_max_arr[i])
@@ -1337,12 +1380,8 @@ def _solve_nnls(
 
         return prop2
 
-    if n_jobs == 1:
-        results = [solve_single(i) for i in range(n_spots)]
-    else:
-        results = Parallel(n_jobs=n_jobs)(
-            delayed(solve_single)(i) for i in range(n_spots)
-        )
+    # scipy nnls releases the GIL: threads parallelise it without start-up cost
+    results = _map_spots(solve_single, n_spots, n_jobs, prefer="threads")
 
     return np.column_stack(results)
 
@@ -1366,8 +1405,8 @@ def _solve_nnls_gpu(
     results = []
     for i in range(n_spots):
         ts = theta_sum[i]
-        if ts <= 0.01:
-            results.append(np.full(n_cell, max(ts, 0) / n_cell))
+        if ts <= DEGENERATE_THETA_SUM:
+            results.append(_degenerate_props(ts, n_cell))
             continue
 
         b_gpu = B_gpu[:, i]
@@ -1408,7 +1447,6 @@ def _solve_constr_optim(
     Matches R's stats::constrOptim(grad=NULL) for Level 2 deconvolution.
     Two-pass: unweighted LS, then weighted by 1/(fitted + 1). Runs on CPU.
     """
-    from joblib import Parallel, delayed
 
     from spatialgpu.deconvolution.constr_optim import constr_optim
 
@@ -1419,8 +1457,8 @@ def _solve_constr_optim(
 
     def solve_single(i: int) -> np.ndarray:
         ts = theta_sum[i]
-        if ts <= 0.01:
-            return np.full(n_cell, max(ts, 0) / n_cell)
+        if ts <= DEGENERATE_THETA_SUM:
+            return _degenerate_props(ts, n_cell)
 
         b = B[:, i]
         ppmin = float(pp_min_arr[i])
@@ -1452,12 +1490,7 @@ def _solve_constr_optim(
 
         return np.clip(prop2, 0.0, None)
 
-    if n_jobs == 1:
-        results = [solve_single(i) for i in range(n_spots)]
-    else:
-        results = Parallel(n_jobs=n_jobs)(
-            delayed(solve_single)(i) for i in range(n_spots)
-        )
+    results = _map_spots(solve_single, n_spots, n_jobs)
 
     return np.column_stack(results)
 
@@ -1480,7 +1513,6 @@ def _solve_trust_constr(
 
     import warnings
 
-    from joblib import Parallel, delayed
     from scipy.optimize import Bounds, LinearConstraint, minimize
 
     n_spots = B.shape[1]
@@ -1493,8 +1525,8 @@ def _solve_trust_constr(
 
     def solve_single(i: int) -> np.ndarray:
         ts = theta_sum[i]
-        if ts <= 0.01:
-            return np.full(n_cell, max(ts, 0) / n_cell)
+        if ts <= DEGENERATE_THETA_SUM:
+            return _degenerate_props(ts, n_cell)
 
         b = B[:, i]
         ppmin = float(pp_min_arr[i])
@@ -1559,12 +1591,7 @@ def _solve_trust_constr(
             )
         return np.clip(res2.x, 0.0, None)
 
-    if n_jobs == 1:
-        results = [solve_single(i) for i in range(n_spots)]
-    else:
-        results = Parallel(n_jobs=n_jobs)(
-            delayed(solve_single)(i) for i in range(n_spots)
-        )
+    results = _map_spots(solve_single, n_spots, n_jobs)
 
     return np.column_stack(results)
 
@@ -1590,8 +1617,8 @@ def _solve_trust_constr_gpu(
     results = []
     for i in range(n_spots):
         ts = theta_sum[i]
-        if ts <= 0.01:
-            results.append(np.full(n_cell, max(ts, 0) / n_cell))
+        if ts <= DEGENERATE_THETA_SUM:
+            results.append(_degenerate_props(ts, n_cell))
             continue
 
         b_gpu = B_gpu[:, i]

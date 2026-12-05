@@ -79,15 +79,12 @@ def spatial_neighbors(
     >>> adata.obsp["spatial_connectivities"]
     <sparse matrix of shape (n_cells, n_cells)>
     """
-    from spatialgpu.core.backend import get_backend
     from spatialgpu.graph.utils import get_spatial_coords
 
     if copy:
         adata = adata.copy()
 
     coords = get_spatial_coords(adata, spatial_key=spatial_key)
-
-    get_backend()
 
     # Build graph based on method
     if radius is not None:
@@ -110,7 +107,7 @@ def spatial_neighbors(
     if transform == "spectral":
         connectivities = _spectral_transform(connectivities)
     elif transform == "cosine":
-        connectivities = _cosine_transform(connectivities, coords)
+        connectivities = _cosine_transform(connectivities)
 
     # Store results
     adata.obsp[f"{key_added}_connectivities"] = connectivities
@@ -255,27 +252,9 @@ def _knn_graph_gpu(
     # Build sparse matrices (exclude self-neighbors)
     row_indices, col_indices, dist_values = _knn_edges(coords, indices_arr)
 
-    # Connectivity matrix (binary)
-    connectivities = sparse.csr_matrix(
-        (np.ones(len(row_indices)), (row_indices, col_indices)),
-        shape=(n_cells, n_cells),
+    connectivities, distances = _symmetric_knn_matrices(
+        row_indices, col_indices, dist_values, n_cells, set_diag
     )
-
-    # Distance matrix
-    distances = sparse.csr_matrix(
-        (dist_values, (row_indices, col_indices)),
-        shape=(n_cells, n_cells),
-    )
-
-    # Make symmetric
-    connectivities = (connectivities + connectivities.T).astype(bool).astype(float)
-    connectivities = sparse.csr_matrix(connectivities)
-
-    # Union of both directions; an edge stored once keeps its full distance
-    distances = sparse.csr_matrix(distances.maximum(distances.T))
-
-    if set_diag:
-        connectivities.setdiag(1)
 
     return connectivities, distances
 
@@ -300,6 +279,36 @@ def _knn_edges(
     return row_indices, col_indices, dist_values
 
 
+def _symmetric_knn_matrices(
+    row_indices: NDArray,
+    col_indices: NDArray,
+    dist_values: NDArray,
+    n_cells: int,
+    set_diag: bool,
+) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+    """Symmetric connectivity and distance matrices from directed kNN edges."""
+    connectivities = sparse.csr_matrix(
+        (np.ones(len(row_indices)), (row_indices, col_indices)),
+        shape=(n_cells, n_cells),
+    )
+
+    distances = sparse.csr_matrix(
+        (dist_values, (row_indices, col_indices)),
+        shape=(n_cells, n_cells),
+    )
+
+    # Make symmetric
+    connectivities = (connectivities + connectivities.T).astype(bool).astype(float)
+    connectivities = sparse.csr_matrix(connectivities)
+
+    # Union of both directions; an edge stored once keeps its full distance
+    distances = sparse.csr_matrix(distances.maximum(distances.T))
+
+    if set_diag:
+        connectivities.setdiag(1)
+    return connectivities, distances
+
+
 def _knn_graph_cpu(
     coords: NDArray,
     n_neighbors: int,
@@ -322,25 +331,9 @@ def _knn_graph_cpu(
     # Build sparse matrices (exclude self)
     row_indices, col_indices, dist_values = _knn_edges(coords, indices_arr)
 
-    connectivities = sparse.csr_matrix(
-        (np.ones(len(row_indices)), (row_indices, col_indices)),
-        shape=(n_cells, n_cells),
+    connectivities, distances = _symmetric_knn_matrices(
+        row_indices, col_indices, dist_values, n_cells, set_diag
     )
-
-    distances = sparse.csr_matrix(
-        (dist_values, (row_indices, col_indices)),
-        shape=(n_cells, n_cells),
-    )
-
-    # Make symmetric
-    connectivities = (connectivities + connectivities.T).astype(bool).astype(float)
-    connectivities = sparse.csr_matrix(connectivities)
-
-    # Union of both directions; an edge stored once keeps its full distance
-    distances = sparse.csr_matrix(distances.maximum(distances.T))
-
-    if set_diag:
-        connectivities.setdiag(1)
 
     return connectivities, distances
 
@@ -386,25 +379,20 @@ def _radius_graph_gpu(
     coords: NDArray,
     radius: float,
     set_diag: bool = False,
+    xp=None,
 ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
-    """GPU implementation of radius graph."""
-    from spatialgpu.core.array_utils import to_cpu, to_gpu
-    from spatialgpu.core.backend import get_backend
-
-    get_backend()
-    import cupy as cp
+    """GPU radius graph; ``xp`` = CuPy (default) or NumPy (same code, for tests)."""
+    if xp is None:
+        import cupy as xp
 
     n_cells = coords.shape[0]
-    coords_gpu = to_gpu(coords.astype(np.float32))
+    # Centred float64: the ||a||^2+||b||^2-2ab expansion in float32 on raw
+    # Xenium-scale coordinates loses whole units (self-loops, wrong edges).
+    coords_gpu = xp.asarray(coords.astype(np.float64) - coords.mean(axis=0))
 
-    # Compute pairwise distances in chunks to manage memory
     chunk_size = min(10000, n_cells)
-    rows = []
-    cols = []
-    dists = []
-
-    # Pre-compute squared norms for memory-efficient distance computation
-    all_sq_norms = cp.sum(coords_gpu**2, axis=1, keepdims=True)
+    rows, cols, dists = [], [], []
+    all_sq_norms = xp.sum(coords_gpu**2, axis=1, keepdims=True)
 
     for i in range(0, n_cells, chunk_size):
         end_i = min(i + chunk_size, n_cells)
@@ -414,43 +402,38 @@ def _radius_graph_gpu(
         for j in range(0, n_cells, chunk_size):
             end_j = min(j + chunk_size, n_cells)
             chunk_j = coords_gpu[j:end_j]
-
-            # ||a-b||^2 = ||a||^2 + ||b||^2 - 2*a.b (avoids large 3D intermediate)
             dists_sq = chunk_sq_i + all_sq_norms[j:end_j].T - 2.0 * chunk_i @ chunk_j.T
-            dist_chunk = cp.sqrt(cp.maximum(dists_sq, 0.0))
+            # Expansion distances only pick candidates (with slack); edges and
+            # lengths come from exact differences, self-pairs dropped by index.
+            candidates = dists_sq <= (radius * (1 + 1e-6)) ** 2 + 1e-9
+            local_rows, local_cols = xp.where(candidates)
+            diff = coords_gpu[local_rows + i] - coords_gpu[local_cols + j]
+            d_exact = xp.sqrt((diff * diff).sum(axis=1))
+            keep = (d_exact <= radius) & (local_rows + i != local_cols + j)
+            rows.append(_host(local_rows[keep]) + i)
+            cols.append(_host(local_cols[keep]) + j)
+            dists.append(_host(d_exact[keep]))
 
-            # Find pairs within radius
-            mask = (dist_chunk <= radius) & (dist_chunk > 0)
-            local_rows, local_cols = cp.where(mask)
+    all_rows = np.concatenate(rows) if rows else np.array([], dtype=np.int64)
+    all_cols = np.concatenate(cols) if cols else np.array([], dtype=np.int64)
+    all_dists = np.concatenate(dists) if dists else np.array([], dtype=np.float64)
 
-            rows.append(to_cpu(local_rows) + i)
-            cols.append(to_cpu(local_cols) + j)
-            dists.append(to_cpu(dist_chunk[mask]))
-
-    # Concatenate all results
-    if rows:
-        all_rows = np.concatenate(rows)
-        all_cols = np.concatenate(cols)
-        all_dists = np.concatenate(dists)
-    else:
-        all_rows = np.array([], dtype=np.int64)
-        all_cols = np.array([], dtype=np.int64)
-        all_dists = np.array([], dtype=np.float32)
-
-    # Build sparse matrices
     connectivities = sparse.csr_matrix(
-        (np.ones(len(all_rows)), (all_rows, all_cols)),
-        shape=(n_cells, n_cells),
+        (np.ones(len(all_rows)), (all_rows, all_cols)), shape=(n_cells, n_cells)
     )
+    # Like the CPU path (sklearn + eliminate_zeros): coincident distinct cells
+    # are connected but have no stored distance.
     distances = sparse.csr_matrix(
-        (all_dists, (all_rows, all_cols)),
-        shape=(n_cells, n_cells),
+        (all_dists, (all_rows, all_cols)), shape=(n_cells, n_cells)
     )
-
+    distances.eliminate_zeros()
     if set_diag:
         connectivities.setdiag(1)
-
     return connectivities, distances
+
+
+def _host(a) -> NDArray:
+    return a.get() if hasattr(a, "get") else np.asarray(a)
 
 
 def _radius_graph_cpu(
@@ -558,24 +541,12 @@ def _spectral_transform(adj: sparse.csr_matrix) -> sparse.csr_matrix:
     return d_inv_sqrt @ adj @ d_inv_sqrt
 
 
-def _cosine_transform(
-    adj: sparse.csr_matrix,
-    coords: NDArray,
-) -> sparse.csr_matrix:
-    """Apply cosine similarity transformation."""
-    n = coords.shape[0]
+def _cosine_transform(adj: sparse.csr_matrix) -> sparse.csr_matrix:
+    """Cosine similarity between adjacency rows (squidpy's transform="cosine").
 
-    rows, cols = adj.nonzero()
+    Two cells are similar when they share neighbours; coordinates are not
+    used, so the result does not depend on where the tissue sits.
+    """
+    from sklearn.metrics.pairwise import cosine_similarity
 
-    # Vectorized cosine similarity for connected pairs
-    v1 = coords[rows]
-    v2 = coords[cols]
-    dot = np.sum(v1 * v2, axis=1)
-    norms = np.linalg.norm(v1, axis=1) * np.linalg.norm(v2, axis=1)
-    norms = np.maximum(norms, 1e-12)
-    cos_sims = (dot / norms + 1) / 2  # Scale to [0, 1]
-
-    return sparse.csr_matrix(
-        (cos_sims, (rows, cols)),
-        shape=(n, n),
-    )
+    return sparse.csr_matrix(cosine_similarity(adj, dense_output=False))

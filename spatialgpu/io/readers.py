@@ -13,6 +13,7 @@ from spatialgpu.deconvolution._keys import UNS_TRANSCRIPTS_FILE
 
 if TYPE_CHECKING:
     import anndata as ad
+    import numpy as np
 
 
 def read_visium(
@@ -51,15 +52,10 @@ def read_visium(
     # Use scanpy's built-in reader
     adata = sc.read_visium(path, count_file=count_file, library_id=library_id)
 
-    # Ensure spatial coordinates are in obsm
-    if spatial_key not in adata.obsm:
-        # Try to extract from uns
-        if "spatial" in adata.uns:
-            lib_id = library_id or list(adata.uns["spatial"].keys())[0]
-            if "tissue_positions" in adata.uns["spatial"][lib_id]:
-                coords = adata.uns["spatial"][lib_id]["tissue_positions"]
-                if isinstance(coords, pd.DataFrame):
-                    adata.obsm[spatial_key] = coords[["array_row", "array_col"]].values
+    # scanpy stores pixel coordinates in obsm["spatial"]; expose them under
+    # the requested key
+    if spatial_key not in adata.obsm and "spatial" in adata.obsm:
+        adata.obsm[spatial_key] = adata.obsm["spatial"]
 
     return adata
 
@@ -206,7 +202,14 @@ def read_cosmx(
             fov = [fov]
         expr_df = expr_df[expr_df["fov"].isin(fov)]
 
-    # Extract cell IDs and gene names
+    # cell_ID 0 collects transcripts outside any cell: not a cell
+    expr_df = expr_df[expr_df["cell_ID"] != 0]
+
+    # Cells are identified by (fov, cell_ID); cell_ID restarts in every FOV
+    cell_ids = pd.Index(
+        expr_df["fov"].astype(str) + "_" + expr_df["cell_ID"].astype(str)
+    )
+
     id_cols = [
         "cell_ID",
         "fov",
@@ -219,32 +222,39 @@ def read_cosmx(
         c for c in expr_df.columns if c not in id_cols and c not in ["cell", "Cell"]
     ]
 
-    # Create count matrix
-    X = expr_df[gene_cols].values
-
-    # Create AnnData
-    cell_ids = [f"cell_{i}" for i in range(len(expr_df))]
-
     adata = ad.AnnData(
-        X=sparse.csr_matrix(X),
+        X=sparse.csr_matrix(expr_df[gene_cols].values),
         obs=pd.DataFrame(index=cell_ids),
         var=pd.DataFrame(index=gene_cols),
     )
 
-    # Add metadata
-    for col in id_cols:
-        if col in expr_df.columns:
-            adata.obs[col] = expr_df[col].values
+    # Cell metadata (coordinates, area, ...) live in *metadata_file.csv
+    meta_files = sorted(path.glob("*metadata_file*.csv"))
+    if len(meta_files) > 1:
+        raise ValueError(
+            f"Several metadata files match in {path}: {[f.name for f in meta_files]}"
+        )
+    if meta_files:
+        meta = pd.read_csv(meta_files[0])
+        meta.index = meta["fov"].astype(str) + "_" + meta["cell_ID"].astype(str)
+        meta = _align_cells(meta, cell_ids, meta_files[0].name)
+        meta_cols = meta
+    else:
+        meta_cols = expr_df.set_index(cell_ids)
 
-    # Add spatial coordinates
-    if "CenterX_global_px" in expr_df.columns:
-        adata.obsm[spatial_key] = expr_df[
-            ["CenterX_global_px", "CenterY_global_px"]
-        ].values
-    elif "CenterX_local_px" in expr_df.columns:
-        adata.obsm[spatial_key] = expr_df[
-            ["CenterX_local_px", "CenterY_local_px"]
-        ].values
+    for col in meta_cols.columns:
+        if col in gene_cols:
+            continue
+        adata.obs[col] = meta_cols[col].values
+
+    # Spatial coordinates (global preferred)
+    for x_col, y_col in [
+        ("CenterX_global_px", "CenterY_global_px"),
+        ("CenterX_local_px", "CenterY_local_px"),
+    ]:
+        if x_col in meta_cols.columns and y_col in meta_cols.columns:
+            adata.obsm[spatial_key] = meta_cols[[x_col, y_col]].to_numpy(dtype=float)
+            break
 
     return adata
 
@@ -295,11 +305,13 @@ def read_merscope(
     # Find metadata
     meta_file = path / "cell_metadata.csv"
     if not meta_file.exists():
-        meta_files = list(path.glob("*metadata*.csv"))
-        if meta_files:
-            meta_file = meta_files[0]
-        else:
-            meta_file = None
+        meta_files = sorted(path.glob("*metadata*.csv"))
+        if len(meta_files) > 1:
+            raise ValueError(
+                f"Several metadata files match in {path}: "
+                f"{[f.name for f in meta_files]}; expected cell_metadata.csv."
+            )
+        meta_file = meta_files[0] if meta_files else None
 
     # Create AnnData
     X = df.values
@@ -317,8 +329,7 @@ def read_merscope(
         meta_df = pd.read_csv(meta_file, index_col=0)
         meta_df.index = meta_df.index.astype(str)
 
-        # Reindex to match
-        meta_df = meta_df.reindex(cell_ids)
+        meta_df = _align_cells(meta_df, cell_ids, meta_file.name)
 
         for col in meta_df.columns:
             adata.obs[col] = meta_df[col].values
@@ -335,6 +346,31 @@ def read_merscope(
                 break
 
     return adata
+
+
+def _align_cells(table: pd.DataFrame, cell_ids, source: str) -> pd.DataFrame:
+    """Reorder ``table`` rows to ``cell_ids``; raise if any cell is missing.
+
+    reindex alone would silently give missing cells NaN metadata/coordinates.
+    """
+    cell_ids = pd.Index(cell_ids).astype(str)
+    missing = cell_ids.difference(table.index)
+    if len(missing) > 0:
+        raise ValueError(
+            f"{len(missing)} cells are missing from {source}, "
+            f"e.g. {list(missing[:3])}."
+        )
+    return table.loc[cell_ids]
+
+
+def _pop_coords(
+    counts_df: pd.DataFrame, x_col: str, y_col: str
+) -> tuple[pd.DataFrame, np.ndarray | None]:
+    """Split x/y columns out of a count table (coordinates are not genes)."""
+    if x_col in counts_df.columns and y_col in counts_df.columns:
+        coords = counts_df[[x_col, y_col]].to_numpy(dtype=float)
+        return counts_df.drop(columns=[x_col, y_col]), coords
+    return counts_df, None
 
 
 def read_spatial_csv(
@@ -383,18 +419,25 @@ def read_spatial_csv(
     # Read count data
     counts_df = pd.read_csv(count_file, index_col=0)
 
+    # Without a coordinate file, coordinates live in the count table
+    coords = None
+    if coord_file is None:
+        counts_df, coords = _pop_coords(counts_df, x_col, y_col)
+
     # Create AnnData
     adata = ad.AnnData(
         X=sparse.csr_matrix(counts_df.values),
         obs=pd.DataFrame(index=counts_df.index.astype(str)),
         var=pd.DataFrame(index=counts_df.columns.tolist()),
     )
+    if coords is not None:
+        adata.obsm[spatial_key] = coords
 
     # Read coordinates
     if coord_file is not None:
         coord_df = pd.read_csv(coord_file, index_col=0)
         coord_df.index = coord_df.index.astype(str)
-        coord_df = coord_df.reindex(adata.obs_names)
+        coord_df = _align_cells(coord_df, adata.obs_names, Path(coord_file).name)
 
         adata.obsm[spatial_key] = coord_df[[x_col, y_col]].values
 
@@ -441,12 +484,19 @@ def read_spatial_parquet(
     if counts_df.index.name is None:
         counts_df = counts_df.set_index(counts_df.columns[0])
 
+    # Without a coordinate file, coordinates live in the count table
+    coords = None
+    if coord_file is None:
+        counts_df, coords = _pop_coords(counts_df, x_col, y_col)
+
     # Create AnnData
     adata = ad.AnnData(
         X=sparse.csr_matrix(counts_df.values),
         obs=pd.DataFrame(index=counts_df.index.astype(str)),
         var=pd.DataFrame(index=counts_df.columns.tolist()),
     )
+    if coords is not None:
+        adata.obsm[spatial_key] = coords
 
     # Read coordinates
     if coord_file is not None:
@@ -454,7 +504,7 @@ def read_spatial_parquet(
         if coord_df.index.name is None:
             coord_df = coord_df.set_index(coord_df.columns[0])
         coord_df.index = coord_df.index.astype(str)
-        coord_df = coord_df.reindex(adata.obs_names)
+        coord_df = _align_cells(coord_df, adata.obs_names, Path(coord_file).name)
 
         adata.obsm[spatial_key] = coord_df[[x_col, y_col]].values
 
