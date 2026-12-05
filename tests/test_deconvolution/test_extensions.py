@@ -121,7 +121,9 @@ def _malignant_sc(adata, n_per_state=30, seed=0):
     rng = np.random.default_rng(seed)
     x = adata.X[:60]
     profile = np.asarray(x.mean(axis=0)).ravel()
-    keep = np.argsort(profile)[::-1][:2000]
+    # Stable sort: many genes tie at the cut-off, and numpy versions order
+    # ties differently under the default sort (CI picked other genes)
+    keep = np.argsort(-profile, kind="stable")[:2000]
     genes = np.asarray(adata.var_names)[keep]
     profile = profile[keep] / profile[keep].sum()
     blocks = []
