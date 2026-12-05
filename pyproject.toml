@@ -133,9 +133,7 @@ select = [
 ignore = [
     "E501",  # line too long (handled by black)
     "B008",  # do not perform function calls in argument defaults
-    "UP007", # Use X | Y for union types (needs Python 3.10+)
     "UP035", # Import from collections.abc (keep typing for compatibility)
-    "UP045", # Use X | None for Optional (needs Python 3.10+)
     "B905",  # zip() without strict= (enabled by the 3.10 floor; not audited yet)
 ]
 
@@ -147,7 +145,8 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-v --cov=spatialgpu --cov-report=term-missing"
+# Coverage is opt-in (CI passes --cov); a plain `pytest` must not need pytest-cov
+addopts = "-v --strict-markers"
 markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "network: downloads data over the internet (deselected in CI)",

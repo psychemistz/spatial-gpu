@@ -579,3 +579,25 @@ class TestCellposeApi:
         for req in reqs:
             assert "3.1.1" in req.specifier
             assert "4.0" not in req.specifier, str(req)
+
+
+@pytest.mark.parametrize("n_images, n_batches", [(8, 2), (9, 3), (4, 1)])
+def test_segment_batch_progress_total(monkeypatch, n_images, n_batches):
+    """L5: the progress total was len // batch_size + 1 (one too many if exact)."""
+    import spatialgpu.segmentation.core as core
+
+    totals = []
+
+    def fake_tqdm(iterable, total=None, **kwargs):
+        items = list(iterable)
+        totals.append(len(items) if total is None else total)
+        return items
+
+    monkeypatch.setattr(core, "tqdm", fake_tqdm)
+    segmenter = core.CellSegmenter(
+        model=TestSegmentCellsForwardsChannels._recording_model()
+    )
+    images = [np.zeros((8, 8))] * n_images
+    results = segmenter.segment_batch(images, batch_size=4)
+    assert len(results) == n_images
+    assert totals == [n_batches]

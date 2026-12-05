@@ -392,11 +392,8 @@ class CellSegmenter:
 
         iterator = range(0, len(images), batch_size)
         if show_progress:
-            iterator = tqdm(
-                list(iterator),
-                desc="Segmenting batches",
-                total=len(images) // batch_size + 1,
-            )
+            # tqdm takes the total (number of batches) from the list
+            iterator = tqdm(list(iterator), desc="Segmenting batches")
 
         for i in iterator:
             batch = images[i : i + batch_size]
