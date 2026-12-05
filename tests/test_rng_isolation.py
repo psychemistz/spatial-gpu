@@ -48,4 +48,10 @@ def test_seeded_outputs_unchanged():
 
 @pytest.mark.slow
 def test_malignant_states_unchanged():
-    np.testing.assert_array_equal(malignant_states(), GOLDEN["malignant_states"])
+    # The clustering/solvers go through BLAS, whose rounding differs between
+    # CPU models (max ~5e-12 seen on a GPU node vs the login node). The RNG
+    # change must not alter the result, so compare at rounding level; the
+    # RNG-only outputs above stay bit-identical.
+    np.testing.assert_allclose(
+        malignant_states(), GOLDEN["malignant_states"], rtol=0, atol=1e-9
+    )
