@@ -4,12 +4,15 @@ Pass 1 · 2026-12-04 · base `main` 8a26c75 · branch `chore/techdebt-pass-1`
 
 **Status (2026-12-05):**
 
-- HIGH: H1–H14 fixed and verified on CPU, and on an L40S for the GPU paths (job 55888309). H15 is open
-  until the cellpose 4 API has been confirmed.
+- HIGH: H1–H15 fixed and verified on CPU, and on an L40S for the GPU paths (job 55888309). H15 was
+  checked against the cellpose 3.1.1.3 and 4.2.1.1 wheels.
 - MEDIUM FIX: 30 of 30 fixed (M17 GPU-verified in job 55889038, which also ran the tracked
   scripts/slurm_test_gpu.sh). M18 and M26 are partly done.
-- LOW and DECISION items are open.
-- New findings from Pass 1 are in section 7.
+- LOW FIX: L1–L5 done (Pass 2), except the .gitignore cleanup, which became decision D-L7.
+  L2–L4 were checked output-identical with a before/after harness (see 4a); the whole tracked GPU
+  suite ran on the final code (job 55891705: 504 passed, 22 skipped, 0 failed; log in
+  /scratch/cluster_scratch/parks34/sg_techdebt_gpu/tests_gpu_55891705.out).
+- DECISION items are open (sections 1e, 3, 4b, and N1/N2 in section 7). N3 is fixed.
 
 This ledger combines a repository review (correctness) and a tech-debt scan. The scan follows the
 `techdebt` checklist: duplication, dead code, outdated patterns, smells, and missing best practice.
@@ -81,7 +84,7 @@ ID   file:line                               SEVERITY · CLASS · status
 |----------|----:|---------:|-----:|
 | HIGH     | 15 (H1–H15) | 3 (D-H1–D-H3) | 0 |
 | MEDIUM   | 30 (M1–M30) | 12 (D-M1–D-M12) | 0 |
-| LOW      | 5 bundles (L1–L5) | 6 (D-L1–D-L6) | 9 (K1–K9) |
+| LOW      | 5 bundles (L1–L5) | 7 (D-L1–D-L7) | 9 (K1–K9) |
 
 The HIGH items cluster in four places:
 
@@ -245,13 +248,16 @@ H14  segmentation/core.py:188; utils.py:164-244       HIGH · FIX · fixed 6cdd1
      Action   Validate 0 <= overlap < tile_size. Splitting cells larger than the overlap is D-H1b.
      Verify   overlap >= tile_size raises ValueError.
 
-H15  pyproject.toml:67; segmentation/models.py:93,142 HIGH · FIX · open   [unverified]
-     Defect   cellpose>=2.0 has no upper bound. This review believes Cellpose 4 removed
-              models.Cellpose and changed eval to return 3 values; cellpose is not installed here,
-              so that could not be checked.
+H15  pyproject.toml:67; segmentation/models.py:93,142 HIGH · FIX · fixed f619f49   [verified]
+     Defect   cellpose>=2.0 has no upper bound. Confirmed from the wheels: cellpose 4.2.1.1 has
+              no models.Cellpose (only CellposeModel, which ignores model_type) and its eval
+              returns 3 values; cellpose 3.1.1.3 matches the calls made here.
      Impact   A fresh `pip install spatial-gpu[segmentation]` may crash on the default model.
-     Action   Confirm against the cellpose 4 changelog, then pin cellpose>=2,<4 (or port).
-     Verify   A test with a stubbed cellpose.models module for the API shape the code calls.
+     Action   Pin cellpose>=2.0,<4. If cellpose 4 is installed anyway, raise ImportError naming
+              'cellpose<4' instead of an AttributeError.
+     Verify   TestCellposeApi: stubbed cellpose.models in the v3 shape segments correctly; the v4
+              shape raises the clear error; the pyproject spec admits 3.1.1 and excludes 4.0.
+              The last two failed before the fix.
 ```
 
 ### 1e. HIGH decisions
@@ -521,6 +527,18 @@ M30  scripts/slurm_tutorial_t4t5_gpu.sh, _t7_gpu.sh, slurm_gen_figs_gpu_t1_t4_t5
 
 ### 4a. LOW · FIX (output-identical cleanups)
 
+Status (Pass 2): L1 8d4765d, L2 836ac34, L3 a1fbcee, L4 6d394ae, L5 157a22a. Every commit was gated
+on the full CPU suite (L1, dead code only, had no other check). For L2–L4, a harness recorded the outputs of each touched function at
+8d4765d (deconvolution BRCA/PANCAN/LIHC and the large path, SecAct patterns and CCC, kNN, Ripley
+K/L, benchmark_suite, the velocity plots as pixels). The outputs after each commit were compared
+with it (rtol 1e-12): no differences. Swapping the background pairs of one CCC direction made it
+report `ccc`, so the harness can fail. Behaviour changes, each with a test that failed first:
+L3 warns when the QP solver has not converged (never fires on the synthetic data); L4 raises on
+a missing signature file, writes 1-D and 4-D+ coordinates, recomputes the CCC filter on every call,
+and warns when the velocity plot's signal_mode does not match the data; L5 fixes the progress
+total. Not done: the Stage-1 "normalise" helper (the two CPM blocks normalise different inputs) and
+the .gitignore cleanup (D-L7).
+
 - **L1 · dead code**
   - `secact.py`:
     - the double `expr @ weights` (269-274)
@@ -583,6 +601,9 @@ M30  scripts/slurm_tutorial_t4t5_gpu.sh, _t7_gpu.sh, slurm_gen_figs_gpu_t1_t4_t5
   the key (which changes plot orientation), or delete the flip?
 - **D-L6 · colour shuffles**: the segmentation overlay and boundary colour shuffles reset the global
   RNG and give different colours on every run.
+- **D-L7 · `.gitignore` legacy entries**: the 25 `/scripts/...` R-parity entries match no file in
+  this checkout, but their comment says the scripts are kept locally. Dropping the entries could get
+  them committed from a machine that has them. Delete the entries, or keep them?
 
 ### 4c. LOW · KEEP
 
@@ -668,6 +689,9 @@ N2   deconvolution/core.py (small-path malignant inference)   MEDIUM · investig
      Action   Reproduce on real data with a known tumour region before changing anything; the
               synthetic tumour model is crude.
 
-N3   benchmarks/synthetic.py:60,149,267   LOW · FIX
+N3   benchmarks/synthetic.py:60,149,267   LOW · FIX · fixed 3a40db4
      Defect   np.random.seed(seed) resets the global stream (same class as M13); not in M13's list.
+     Action   Local RandomState(seed), as in M13.
+     Verify   tests/test_rng_isolation.py: the global stream is untouched (failed before); outputs
+              equal tests/data/synthetic_golden.npz, recorded at the commit before the fix.
 ```
