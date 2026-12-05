@@ -427,7 +427,10 @@ class TestCosineTransform:
         return a
 
     def test_matches_squidpy_definition(self):
-        from squidpy.gr._build import _transform_a_cosine
+        try:  # squidpy >= 1.8 moved it from gr._build to gr.neighbors
+            from squidpy.gr.neighbors import _transform_a_cosine
+        except ImportError:
+            from squidpy.gr._build import _transform_a_cosine
 
         import spatialgpu as sp
 
