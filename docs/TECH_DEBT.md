@@ -6,8 +6,8 @@ Pass 1 · 2026-12-04 · base `main` 8a26c75 · branch `chore/techdebt-pass-1`
 
 - HIGH: H1–H14 fixed and verified on CPU, and on an L40S for the GPU paths (job 55888309). H15 is open
   until the cellpose 4 API has been confirmed.
-- MEDIUM FIX: 28 of 30 fixed. M3 and M7 are open; M17 still needs its GPU check; M18 and M26 are
-  partly done.
+- MEDIUM FIX: 28 of 30 fixed (M17 GPU-verified in job 55889038, which also ran the tracked
+  scripts/slurm_test_gpu.sh). M3 and M7 are open; M18 and M26 are partly done.
 - LOW and DECISION items are open.
 - New findings from Pass 1 are in section 7.
 
@@ -389,7 +389,7 @@ M16  core/backend.py:134, 194
      Action   Preserve _backend_type across the refresh.
 
 M17  core/array_utils.py:53-72, 190-200
-     Status   fixed 71f4d7f (GPU check pending)
+     Status   fixed 71f4d7f; GPU-verified 55889038 (fails before the fix, passes after)
      Defect   cupyx sparse matrices are not recognised by is_gpu_array or to_cpu. This is latent:
               no current caller passes one.
      Action   Check cupyx.scipy.sparse.issparse and return .get().
