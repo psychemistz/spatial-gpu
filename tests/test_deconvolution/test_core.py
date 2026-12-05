@@ -415,3 +415,47 @@ class TestParallelSolversIdentical:
         else:
             one, two = fn(A, B, k, ts, lo, hi, 1), fn(A, B, k, ts, lo, hi, 2)
         np.testing.assert_array_equal(one, two)
+
+
+class TestLargeDatasetPath:
+    """M2: the >LARGE_DATASET_THRESHOLD path (large malignant inference, chunked
+    Stage 2) runs and recovers known fractions. Thresholds are lowered so a
+    256-spot synthetic dataset takes that path."""
+
+    def test_large_path_recovers_truth(self, monkeypatch, tmp_path):
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from _synthetic_visium import make_counts, make_truth, write_visium_dir
+
+        import spatialgpu.deconvolution as spacet
+        import spatialgpu.deconvolution.core as core
+
+        calls = {"large": 0}
+        orig_large = core._infer_mal_large
+
+        def spy_large(*a, **k):
+            calls["large"] += 1
+            return orig_large(*a, **k)
+
+        monkeypatch.setattr(core, "LARGE_DATASET_THRESHOLD", 200)
+        monkeypatch.setattr(core, "CHUNK_SIZE", 100)
+        monkeypatch.setattr(core, "_infer_mal_large", spy_large)
+
+        truth = make_truth(n_rows=16, n_cols=16, seed=2)
+        d = write_visium_dir(make_counts(truth, seed=2), tmp_path / "v")
+        adata = spacet.quality_control(spacet.create_spacet_object_10x(str(d)))
+        adata = spacet.deconvolution(adata, cancer_type="BRCA")
+
+        assert calls["large"] == 1  # the large-data inference actually ran
+        prop = adata.uns["spacet"]["deconvolution"]["propMat"]
+        assert set(prop.columns) == set(truth.columns)  # all chunks merged
+        assert np.isfinite(prop.values).all() and (prop.values >= -1e-8).all()
+        # The large path infers malignancy from the CNA signature, which this
+        # expression-based synthetic tumour only weakly carries: require a
+        # clearly positive malignant correlation, and tracking elsewhere.
+        for ct in truth.index:
+            est = prop.loc[ct].reindex(truth.columns).values
+            r = np.corrcoef(est, truth.loc[ct].values)[0, 1]
+            assert r > (0.4 if ct == "Malignant" else 0.6), (ct, r)
