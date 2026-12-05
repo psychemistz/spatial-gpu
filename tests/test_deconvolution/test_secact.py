@@ -600,3 +600,26 @@ class TestSignalingPatternsRecovered:
         top = W.idxmax(axis=1)
         assert top[prot_a].nunique() == 1 and top[prot_b].nunique() == 1
         assert top[prot_a].iloc[0] != top[prot_b].iloc[0]  # two distinct patterns
+
+
+class TestVelocityUnchanged:
+    """M7: velocity outputs pinned before the sparse rewrite."""
+
+    def test_outputs_match_golden(self):
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from _velocity_golden import compute
+
+        golden = np.load(
+            Path(__file__).resolve().parents[1] / "data" / "velocity_golden.npz"
+        )
+        got = compute()
+        assert sorted(got) == sorted(k for k in golden.files if k != "base_commit")
+        for key, val in got.items():
+            assert val.shape == golden[key].shape, key
+            assert len(val) > 0, key
+            np.testing.assert_allclose(
+                val, golden[key], rtol=1e-12, atol=0, err_msg=key
+            )
