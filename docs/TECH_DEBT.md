@@ -2,12 +2,12 @@
 
 Pass 1 · 2026-12-04 · base `main` 8a26c75 · branch `chore/techdebt-pass-1`
 
-**Status (2026-12-04):**
+**Status (2026-12-05):**
 
 - HIGH: H1–H14 fixed and verified on CPU, and on an L40S for the GPU paths (job 55888309). H15 is open
   until the cellpose 4 API has been confirmed.
-- MEDIUM FIX: 28 of 30 fixed (M17 GPU-verified in job 55889038, which also ran the tracked
-  scripts/slurm_test_gpu.sh). M3 and M7 are open; M18 and M26 are partly done.
+- MEDIUM FIX: 30 of 30 fixed (M17 GPU-verified in job 55889038, which also ran the tracked
+  scripts/slurm_test_gpu.sh). M18 and M26 are partly done.
 - LOW and DECISION items are open.
 - New findings from Pass 1 are in section 7.
 
@@ -301,10 +301,15 @@ M2   tests/ (deconvolution)
               this untested code.
      Action   Synthetic-Visium tests with LARGE_DATASET_THRESHOLD and CHUNK_SIZE monkeypatched.
 
-M3   deconvolution/extensions.py:442-545
+M3   deconvolution/extensions.py:442-545                [verified]
+     Status   fixed 122f914 (pin 2812dc6)
      Defect   The custom path copies four helpers. That duplication is why H2 is broken in both
               places.
-     Action   Reuse the helpers. Output is identical.
+     Action   Reuse the helpers. Output is identical. _prepare_counts gains to_human (the custom
+              path passes False, see D-M2); _merge_and_store_results gains parent.
+     Verify   propMat, obsm and malRef columns equal tests/data/custom_malignant.npz (recorded
+              at cb2f383, atol 1e-9); states recorded, second call refused. A mutation of the
+              custom merge fails both tests.
 
 M4   deconvolution/secact.py:1343-1356                 [verified]
      Status   fixed 3456062
@@ -324,11 +329,18 @@ M6   deconvolution/visualization_secact.py:910-925, 1103
      Defect   The arrow_color parameter is ignored (hard-coded "black").
      Action   Use the parameter. The default stays "black", so default plots are unchanged.
 
-M7   deconvolution/secact.py:515-585, 782, 879
+M7   deconvolution/secact.py:515-585, 782, 879          [verified]
+     Status   fixed e465fe5 (pin 6347007, GPU test 697e1b8); GPU-verified in job 55890707
      Defect   Velocity builds 2-3 dense n×n float64 arrays (about 20 GB each at 50k spots) and
               densifies genes×cells to use a single gene.
-     Action   Use diag(expr)·W·diag(act) on sparse matrices and extract only the gene row.
-     Verify   Same arrows/points (allclose 1e-12), including duplicate gene names.
+     Action   Use diag(expr)·W·diag(act) on sparse matrices and extract only the gene row
+              (_expression_row; duplicates resolved by the same sort as _rm_duplicates).
+              _densify_weights removed. The GPU branch scales only the stored weights.
+     Verify   Arrows and points for both modes, two genes and the scST variant equal
+              tests/data/velocity_golden.npz (recorded at 2812dc6, rtol 1e-12), with duplicate
+              gene names that change the kept row and the TPM column sums; keep="last" in
+              _rm_duplicates fails it. test_no_dense_expression_or_weights fails on the old
+              code. test_gpu_matches_cpu compares the GPU branch with CPU.
 
 M8   deconvolution/spatial_correlation.py:528-533
      Status   fixed 936ebaa
@@ -491,7 +503,7 @@ M30  scripts/slurm_tutorial_t4t5_gpu.sh, _t7_gpu.sh, slurm_gen_figs_gpu_t1_t4_t5
 | ID | Where | Question |
 |----|-------|----------|
 | D-M1 | `deconvolution/core.py:349-367, 541-600` | Above 20k spots the code requires a CNA signature, so PANCAN and expression-only cancer types raise, and `signature_type` is ignored. Fall back the same way as the small path? |
-| D-M2 | `deconvolution/extensions.py:490-496` | The custom-scRNA path skips the mouse→human conversion of ST counts. Should it convert? That depends on the species of the scRNA input. |
+| D-M2 | `deconvolution/extensions.py:479` (`_prepare_counts(adata, to_human=False)`) | The custom-scRNA path skips the mouse→human conversion of ST counts. Should it convert? That depends on the species of the scRNA input. |
 | D-M3 | `deconvolution/extensions.py:766-779` | Malignant-state clustering uses ward.D2. Does R use ward.D? This needs the R source, which is not installed here. |
 | D-M4 | `graph/ripley.py:93, 212-218` | The per-category null is drawn in the category's own bounding box, not the tissue window (squidpy uses the tissue window). Changing this changes the results. |
 | D-M5 | `core/config.py` | Nothing reads most config fields (compute.*, graph.*, segmentation.*). Wire them up, or document them as reserved? |
