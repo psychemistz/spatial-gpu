@@ -112,6 +112,14 @@ def _rm_duplicates(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _prepare_expression(adata: ad.AnnData, scale_factor: float) -> pd.DataFrame:
+    """Genes x spots: symbols transferred, duplicates removed, TPM + log2."""
+    expr = _get_expression_matrix(adata)
+    expr.index = _transfer_symbol(expr.index.tolist())
+    expr = _rm_duplicates(expr)
+    return _normalize_tpm(expr, scale_factor)
+
+
 def _expression_row(
     adata: ad.AnnData, gene: str, scale_factor: float | None = None
 ) -> pd.Series | None:
@@ -347,10 +355,7 @@ def secact_signaling_patterns(
     # Step 1: Filter by Spearman correlation with neighbor-aggregated expression
     logger.info("Step 1. Filtering secreted proteins")
 
-    expr = _get_expression_matrix(adata)
-    expr.index = _transfer_symbol(expr.index.tolist())
-    expr = _rm_duplicates(expr)
-    expr = _normalize_tpm(expr, scale_factor)
+    expr = _prepare_expression(adata, scale_factor)
 
     # Compute spatial weights
     weights = cal_weights(adata, radius=radius, sigma=sigma, diag_as_zero=True)
@@ -1032,10 +1037,7 @@ def secact_spatial_ccc(
     act = act.clip(lower=0)
 
     # Expression
-    expr = _get_expression_matrix(adata)
-    expr.index = _transfer_symbol(expr.index.tolist())
-    expr = _rm_duplicates(expr)
-    expr = _normalize_tpm(expr, scale_factor)
+    expr = _prepare_expression(adata, scale_factor)
 
     # Neighbor graph via KDTree
     logger.info("Step 1. Filtering")
@@ -1142,49 +1144,30 @@ def secact_spatial_ccc(
             exp_sp = expr_new.loc[sp].values
             act_sp = act_new.loc[sp].values
 
-            # Direction 1: exp(ct1) * act(ct2)
-            ccc_vec = exp_sp[pair_i] * act_sp[pair_j]
-            n_comm = np.sum(ccc_vec > 0)
-            pos_ratio = n_comm / n_neighbor
+            # Both directions: exp(sender) * act(receiver)
+            directions = (
+                (ct1, ct2, cells1, cells2, pair_i, pair_j, bg_i, bg_j),
+                (ct2, ct1, cells2, cells1, pair_j, pair_i, bg_j, bg_i),
+            )
+            for sender, receiver, c_s, c_r, p_s, p_r, b_s, b_r in directions:
+                ccc_vec = exp_sp[p_s] * act_sp[p_r]
+                n_comm = np.sum(ccc_vec > 0)
+                pos_ratio = n_comm / n_neighbor
+                if pos_ratio <= ratio_cutoff:
+                    continue
 
-            if pos_ratio > ratio_cutoff:
                 ccc_raw = np.mean(ccc_vec)
-                bg_vec = exp_sp[bg_i] * act_sp[bg_j]
+                bg_vec = exp_sp[b_s] * act_sp[b_r]
                 bg_means = bg_vec.reshape(n_background, n_neighbor).mean(axis=1)
                 pv = (np.sum(bg_means >= ccc_raw) + 1) / (n_background + 1)
 
                 ccc_results.append(
                     {
-                        "sender": ct1,
+                        "sender": sender,
                         "secretedProtein": sp,
-                        "receiver": ct2,
-                        "sender_count": len(cells1),
-                        "receiver_count": len(cells2),
-                        "neighboringCellPairs": n_neighbor,
-                        "communicatingCellPairs": int(n_comm),
-                        "ratio": pos_ratio,
-                        "pv": pv,
-                    }
-                )
-
-            # Direction 2: exp(ct2) * act(ct1)
-            ccc_vec = exp_sp[pair_j] * act_sp[pair_i]
-            n_comm = np.sum(ccc_vec > 0)
-            pos_ratio = n_comm / n_neighbor
-
-            if pos_ratio > ratio_cutoff:
-                ccc_raw = np.mean(ccc_vec)
-                bg_vec = exp_sp[bg_j] * act_sp[bg_i]
-                bg_means = bg_vec.reshape(n_background, n_neighbor).mean(axis=1)
-                pv = (np.sum(bg_means >= ccc_raw) + 1) / (n_background + 1)
-
-                ccc_results.append(
-                    {
-                        "sender": ct2,
-                        "secretedProtein": sp,
-                        "receiver": ct1,
-                        "sender_count": len(cells2),
-                        "receiver_count": len(cells1),
+                        "receiver": receiver,
+                        "sender_count": len(c_s),
+                        "receiver_count": len(c_r),
                         "neighboringCellPairs": n_neighbor,
                         "communicatingCellPairs": int(n_comm),
                         "ratio": pos_ratio,

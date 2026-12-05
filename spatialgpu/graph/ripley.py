@@ -211,13 +211,7 @@ def _compute_ripley_gpu(
     dists = cp.sqrt(cp.sum(diff**2, axis=2))
 
     # Compute K function
-    K = cp.zeros(len(radii), dtype=cp.float32)
-    for i, r in enumerate(radii_gpu):
-        # Count pairs within radius (excluding self)
-        count = cp.sum((dists <= r) & (dists > 0))
-        K[i] = (area / (n_points * (n_points - 1))) * count
-
-    K = to_cpu(K)
+    K = to_cpu(_k_function(dists, radii_gpu, area, n_points, cp))
 
     # L function (the observed value when mode == "L")
     L = np.sqrt(K / np.pi) - radii
@@ -241,10 +235,7 @@ def _compute_ripley_gpu(
         rand_diff = rand_coords[:, None, :] - rand_coords[None, :, :]
         rand_dists = cp.sqrt(cp.sum(rand_diff**2, axis=2))
 
-        K_sim = cp.zeros(len(radii), dtype=cp.float32)
-        for i, r in enumerate(radii_gpu):
-            count = cp.sum((rand_dists <= r) & (rand_dists > 0))
-            K_sim[i] = (area / (n_points * (n_points - 1))) * count
+        K_sim = _k_function(rand_dists, radii_gpu, area, n_points, cp)
 
         if mode == "L":
             sim_stat = cp.sqrt(K_sim / np.pi) - radii_gpu
@@ -263,6 +254,16 @@ def _compute_ripley_gpu(
     }
 
     return result
+
+
+def _k_function(dists, radii, area: float, n_points: int, xp):
+    """Ripley's K at each radius from a pairwise distance matrix (np or cp)."""
+    K = xp.zeros(len(radii), dtype=xp.float32)
+    for i, r in enumerate(radii):
+        # Count pairs within radius (excluding self)
+        count = xp.sum((dists <= r) & (dists > 0))
+        K[i] = (area / (n_points * (n_points - 1))) * count
+    return K
 
 
 def _compute_ripley_cpu(
@@ -286,10 +287,7 @@ def _compute_ripley_cpu(
     dists = squareform(pdist(coords))
 
     # Compute K function
-    K = np.zeros(len(radii), dtype=np.float32)
-    for i, r in enumerate(radii):
-        count = np.sum((dists <= r) & (dists > 0))
-        K[i] = (area / (n_points * (n_points - 1))) * count
+    K = _k_function(dists, radii, area, n_points, np)
 
     # L function (the observed value when mode == "L")
     L = np.sqrt(K / np.pi) - radii
@@ -308,10 +306,7 @@ def _compute_ripley_cpu(
         rand_coords = rng.uniform(mins, maxs, size=(n_points, coords.shape[1]))
         rand_dists = squareform(pdist(rand_coords))
 
-        K_sim = np.zeros(len(radii), dtype=np.float32)
-        for i, r in enumerate(radii):
-            count = np.sum((rand_dists <= r) & (rand_dists > 0))
-            K_sim[i] = (area / (n_points * (n_points - 1))) * count
+        K_sim = _k_function(rand_dists, radii, area, n_points, np)
 
         if mode == "L":
             sim_stat = np.sqrt(K_sim / np.pi) - radii

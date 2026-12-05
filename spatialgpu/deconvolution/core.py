@@ -37,6 +37,7 @@ from spatialgpu.deconvolution.reference import (
     get_cancer_signature,
     load_comb_ref,
     load_ref_normal_lihc,
+    signature_candidates,
 )
 
 if TYPE_CHECKING:
@@ -430,16 +431,7 @@ def _infer_mal_small(
     sig_ct_used = None
 
     if signature_type is None:
-        if cancer_type == "PANCAN":
-            comb_list = [("expr", "PANCAN")]
-        else:
-            comb_list = [
-                ("CNA", cancer_type),
-                ("expr", cancer_type),
-                ("expr", "PANCAN"),
-            ]
-
-        for cna_expr, ct in comb_list:
+        for cna_expr, ct in signature_candidates(cancer_type):
             try:
                 _, sig = get_cancer_signature(ct, cna_expr)
             except ValueError:
@@ -505,7 +497,9 @@ def _infer_mal_small(
         )
 
     # Compute malignant reference (CPM of malignant spots)
-    spot_mal_idx = np.array([np.where(spot_names == s)[0][0] for s in spot_mal])
+    # First position of each name (as np.where(...)[0][0]), in one pass
+    first_pos = {s: i for i, s in reversed(list(enumerate(spot_names)))}
+    spot_mal_idx = np.array([first_pos[s] for s in spot_mal])
     mal_ref = _compute_mal_ref(counts, gene_names, spot_mal_idx)
 
     # Compute signature from centered expression of malignant spots
@@ -583,12 +577,7 @@ def _infer_mal_large(
 
     # Malignant reference from top spots
     top_idx = np.where(mal_prop >= 1.0)[0]
-    mal_counts = counts[:, top_idx]
-    mal_dense = to_dense_float64(mal_counts)
-    mal_col_sums = np.asarray(mal_dense.sum(axis=0)).ravel()
-    mal_cpm = mal_dense / mal_col_sums[np.newaxis, :] * 1e6
-    mal_ref = np.nanmean(mal_cpm, axis=1)
-    mal_ref = pd.Series(mal_ref, index=gene_names)
+    mal_ref = _compute_mal_ref(counts, gene_names, top_idx)
 
     mal_prop = pd.Series(mal_prop, index=spot_names)
 

@@ -172,6 +172,13 @@ def write_gmt(gmt: dict[str, list[str]], path: str | Path) -> None:
     Path(path).write_text("\n".join(lines) + "\n")
 
 
+def signature_candidates(cancer_type: str) -> list[tuple[str, str]]:
+    """(signature type, cancer type) pairs to try, in order, when none is given."""
+    if cancer_type == "PANCAN":
+        return [("expr", "PANCAN")]
+    return [("CNA", cancer_type), ("expr", cancer_type), ("expr", "PANCAN")]
+
+
 def get_cancer_signature(
     cancer_type: str, sig_type: str | None = None
 ) -> tuple[str, pd.Series]:
@@ -200,16 +207,7 @@ def get_cancer_signature(
                 return (sig_type, series)
         raise ValueError(f"SpaCET does not include {cancer_type} {sig_type} signature.")
 
-    if cancer_type == "PANCAN":
-        comb_list = [("expr", "PANCAN")]
-    else:
-        comb_list = [
-            ("CNA", cancer_type),
-            ("expr", cancer_type),
-            ("expr", "PANCAN"),
-        ]
-
-    for st, ct in comb_list:
+    for st, ct in signature_candidates(cancer_type):
         for name, series in cancer_dict[st].items():
             if ct in name:
                 return (st, series)

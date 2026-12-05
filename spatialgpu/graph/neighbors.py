@@ -252,27 +252,9 @@ def _knn_graph_gpu(
     # Build sparse matrices (exclude self-neighbors)
     row_indices, col_indices, dist_values = _knn_edges(coords, indices_arr)
 
-    # Connectivity matrix (binary)
-    connectivities = sparse.csr_matrix(
-        (np.ones(len(row_indices)), (row_indices, col_indices)),
-        shape=(n_cells, n_cells),
+    connectivities, distances = _symmetric_knn_matrices(
+        row_indices, col_indices, dist_values, n_cells, set_diag
     )
-
-    # Distance matrix
-    distances = sparse.csr_matrix(
-        (dist_values, (row_indices, col_indices)),
-        shape=(n_cells, n_cells),
-    )
-
-    # Make symmetric
-    connectivities = (connectivities + connectivities.T).astype(bool).astype(float)
-    connectivities = sparse.csr_matrix(connectivities)
-
-    # Union of both directions; an edge stored once keeps its full distance
-    distances = sparse.csr_matrix(distances.maximum(distances.T))
-
-    if set_diag:
-        connectivities.setdiag(1)
 
     return connectivities, distances
 
@@ -297,6 +279,36 @@ def _knn_edges(
     return row_indices, col_indices, dist_values
 
 
+def _symmetric_knn_matrices(
+    row_indices: NDArray,
+    col_indices: NDArray,
+    dist_values: NDArray,
+    n_cells: int,
+    set_diag: bool,
+) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+    """Symmetric connectivity and distance matrices from directed kNN edges."""
+    connectivities = sparse.csr_matrix(
+        (np.ones(len(row_indices)), (row_indices, col_indices)),
+        shape=(n_cells, n_cells),
+    )
+
+    distances = sparse.csr_matrix(
+        (dist_values, (row_indices, col_indices)),
+        shape=(n_cells, n_cells),
+    )
+
+    # Make symmetric
+    connectivities = (connectivities + connectivities.T).astype(bool).astype(float)
+    connectivities = sparse.csr_matrix(connectivities)
+
+    # Union of both directions; an edge stored once keeps its full distance
+    distances = sparse.csr_matrix(distances.maximum(distances.T))
+
+    if set_diag:
+        connectivities.setdiag(1)
+    return connectivities, distances
+
+
 def _knn_graph_cpu(
     coords: NDArray,
     n_neighbors: int,
@@ -319,25 +331,9 @@ def _knn_graph_cpu(
     # Build sparse matrices (exclude self)
     row_indices, col_indices, dist_values = _knn_edges(coords, indices_arr)
 
-    connectivities = sparse.csr_matrix(
-        (np.ones(len(row_indices)), (row_indices, col_indices)),
-        shape=(n_cells, n_cells),
+    connectivities, distances = _symmetric_knn_matrices(
+        row_indices, col_indices, dist_values, n_cells, set_diag
     )
-
-    distances = sparse.csr_matrix(
-        (dist_values, (row_indices, col_indices)),
-        shape=(n_cells, n_cells),
-    )
-
-    # Make symmetric
-    connectivities = (connectivities + connectivities.T).astype(bool).astype(float)
-    connectivities = sparse.csr_matrix(connectivities)
-
-    # Union of both directions; an edge stored once keeps its full distance
-    distances = sparse.csr_matrix(distances.maximum(distances.T))
-
-    if set_diag:
-        connectivities.setdiag(1)
 
     return connectivities, distances
 

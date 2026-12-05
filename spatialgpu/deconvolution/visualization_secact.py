@@ -872,6 +872,15 @@ def _get_arrow_intensities(
     return points_df["value"].values[idx]
 
 
+def _rotated_triangle(angle_deg: float):
+    """Triangle marker pointing along ``angle_deg`` (0 = +x)."""
+    from matplotlib.markers import MarkerStyle
+
+    m = MarkerStyle("^")
+    m._transform = m.get_transform().rotate_deg(angle_deg - 90)
+    return m
+
+
 def _draw_velocity_arrows(
     ax: plt.Axes,
     arrow_df: pd.DataFrame,
@@ -888,7 +897,6 @@ def _draw_velocity_arrows(
     opaque black arrows while low-intensity spots get small,
     semi-transparent black arrows.
     """
-    from matplotlib.markers import MarkerStyle
 
     dx = arrow_df["x_change"].values
     dy = arrow_df["y_change"].values
@@ -911,8 +919,7 @@ def _draw_velocity_arrows(
             size = base * (0.6 + 1.4 * t)  # 0.6× – 2× base size
             alpha = 0.45 + 0.45 * t  # 0.45 – 0.9
 
-            m = MarkerStyle("^")
-            m._transform = m.get_transform().rotate_deg(angles[i] - 90)
+            m = _rotated_triangle(angles[i])
             ax.scatter(
                 x_arr[i],
                 y_arr[i],
@@ -932,8 +939,7 @@ def _draw_velocity_arrows(
             sub_y = arrow_df["y_start"].values[mask]
             sub_ang = angles[mask]
             for xi, yi, ang in zip(sub_x, sub_y, sub_ang):
-                m = MarkerStyle("^")
-                m._transform = m.get_transform().rotate_deg(ang - 90)
+                m = _rotated_triangle(ang)
                 ax.scatter(
                     xi,
                     yi,
@@ -1029,7 +1035,6 @@ def _velocity_animated(
     static intensity-based styling.
     """
     from matplotlib.animation import FuncAnimation
-    from matplotlib.markers import MarkerStyle
 
     fig, ax = plt.subplots(figsize=figsize)
 
@@ -1092,8 +1097,7 @@ def _velocity_animated(
             cur_size = final_sizes[i] * progress
             cur_alpha = 0.15 + (final_alphas[i] - 0.15) * progress
 
-            m = MarkerStyle("^")
-            m._transform = m.get_transform().rotate_deg(angles[i] - 90)
+            m = _rotated_triangle(angles[i])
             sc = ax.scatter(
                 x_all[i],
                 y_all[i],
