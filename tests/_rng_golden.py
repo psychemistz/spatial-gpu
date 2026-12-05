@@ -84,3 +84,27 @@ def malignant_states():
     prop = adata.uns["spacet"]["deconvolution"]["propMat"]
     states = prop.loc[[i for i in prop.index if i.startswith("Malignant cell state")]]
     return states.sort_index(axis=1).to_numpy(dtype=float)
+
+
+def synthetic():
+    """N3: seeded benchmark generators (small sizes)."""
+    from spatialgpu.benchmarks.synthetic import (
+        generate_image_with_cells,
+        generate_spatial_clusters,
+        generate_synthetic_data,
+    )
+
+    a = generate_synthetic_data(n_cells=50, n_genes=20, n_clusters=3, seed=5)
+    b = generate_spatial_clusters(
+        n_cells_per_cluster=20, n_clusters=3, n_genes=30, seed=6
+    )
+    image, masks = generate_image_with_cells(n_cells=5, image_size=(64, 64), seed=7)
+    return {
+        "syn_X": a.X.toarray(),
+        "syn_spatial": a.obsm["spatial"],
+        "syn_cluster": np.asarray(a.obs["cluster"], dtype=str),
+        "clu_X": b.X.toarray(),
+        "clu_spatial": b.obsm["spatial"],
+        "img_image": image,
+        "img_masks": masks,
+    }

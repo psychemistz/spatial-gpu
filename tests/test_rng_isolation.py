@@ -55,3 +55,22 @@ def test_malignant_states_unchanged():
     np.testing.assert_allclose(
         malignant_states(), GOLDEN["malignant_states"], rtol=0, atol=1e-9
     )
+
+
+SYNTHETIC_GOLDEN = Path(__file__).parent / "data" / "synthetic_golden.npz"
+
+
+def test_synthetic_generators_leave_global_rng_alone():
+    from _rng_golden import synthetic
+
+    assert _global_state_untouched(synthetic)
+
+
+def test_synthetic_outputs_unchanged():
+    from _rng_golden import synthetic
+
+    golden = np.load(SYNTHETIC_GOLDEN)
+    got = synthetic()
+    assert sorted(got) == sorted(k for k in golden.files if k != "base_commit")
+    for key, val in got.items():
+        np.testing.assert_array_equal(val, golden[key], err_msg=key)
