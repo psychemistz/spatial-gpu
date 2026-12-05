@@ -323,6 +323,11 @@ def secact_signaling_patterns(
          activity and neighbor-aggregated expression (r > 0.05, padj < 0.01).
       2. Run NMF on the filtered, non-negative activity matrix.
 
+    The neighbor aggregation is a weighted *sum* (expression @ RBF weights,
+    not row-normalised), as in R's SecAct. Where spot density varies (tissue
+    edges, scattered spots) the number of neighbors therefore enters the
+    aggregated value; on a regular Visium grid it only affects edge spots.
+
     Parameters
     ----------
     adata : AnnData
@@ -985,6 +990,18 @@ def secact_signaling_velocity_scst(
 # ---------------------------------------------------------------------------
 
 
+def _ccc_filter_key(radius: float, scale_factor: float, spots: list[str]) -> dict:
+    """What the CCC Spearman filter was computed from (stored with ccc_SP)."""
+    import hashlib
+
+    digest = hashlib.sha1("\x1f".join(map(str, spots)).encode()).hexdigest()
+    return {
+        "radius": float(radius),
+        "scale_factor": float(scale_factor),
+        "cells_sha1": digest,
+    }
+
+
 def secact_spatial_ccc(
     adata: ad.AnnData,
     cell_type_col: str,
@@ -1003,6 +1020,13 @@ def secact_spatial_ccc(
     For each cell-type pair, tests whether neighboring cells communicate
     via secreted proteins (expression × activity > 0) more than expected
     by a permutation background.
+
+    Secreted proteins are first filtered by a Spearman correlation of
+    activity with the *sum* of neighbors' expression (binary adjacency, as in
+    R), so cells with more neighbors get larger aggregated values. The
+    filter is stored in ``ccc_SP`` and, as in R, reused by later calls, but
+    only when radius, scale_factor and the cell set are unchanged
+    (``ccc_SP_key``).
 
     Parameters
     ----------
@@ -1087,9 +1111,16 @@ def secact_spatial_ccc(
         columns=common_spots,
     )
 
-    # Filter SPs by Spearman correlation. Always recomputed: a stored ccc_SP
-    # may come from another radius or another dataset state.
-    corr_df = _sp_correlation_filter(act_new, expr_new_aggr)
+    # Filter SPs by Spearman correlation. As in R, a stored ccc_SP is reused,
+    # but only if it was computed from the same radius, scale and cells.
+    filter_key = _ccc_filter_key(radius, scale_factor, common_spots)
+    if (
+        secact_out.get("ccc_SP") is not None
+        and secact_out.get("ccc_SP_key") == filter_key
+    ):
+        corr_df = secact_out["ccc_SP"]
+    else:
+        corr_df = _sp_correlation_filter(act_new, expr_new_aggr)
 
     keep_mask = ~corr_df["r"].isna() & (corr_df["r"] > 0.05) & (corr_df["padj"] < 0.01)
     corr_genes = corr_df.index[keep_mask].tolist()
@@ -1186,6 +1217,7 @@ def secact_spatial_ccc(
         ccc_df = pd.DataFrame()
 
     secact_out["ccc_SP"] = corr_df
+    secact_out["ccc_SP_key"] = filter_key
     secact_out["SecretedProteinCCC"] = ccc_df
 
     logger.info("CCC done: %d significant interactions.", len(ccc_df))

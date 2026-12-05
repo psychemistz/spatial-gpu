@@ -704,6 +704,30 @@ class TestSmallDefects:
             out["SecretedProteinCCC"], ref["SecretedProteinCCC"]
         )
 
+    def test_ccc_filter_reused_for_same_inputs(self):
+        """As R: a second call with the same radius/spots reuses ccc_SP."""
+        adata = self._ccc_adata()
+        secact_spatial_ccc(adata, cell_type_col="cell_type", radius=200)
+        out = adata.uns["spacet"]["SecAct_output"]
+        assert len(out["SecretedProteinCCC"]) > 0
+        # Mark every stored protein as failing the filter: reuse => no CCC rows
+        out["ccc_SP"] = out["ccc_SP"].assign(r=-1.0)
+        secact_spatial_ccc(adata, cell_type_col="cell_type", radius=200)
+        assert len(adata.uns["spacet"]["SecAct_output"]["SecretedProteinCCC"]) == 0
+
+    def test_ccc_filter_without_key_recomputed(self):
+        """A ccc_SP with no record of its inputs cannot be trusted."""
+        adata = self._ccc_adata()
+        fresh = self._ccc_adata()
+        secact_spatial_ccc(fresh, cell_type_col="cell_type", radius=200)
+        ref = fresh.uns["spacet"]["SecAct_output"]
+        out = adata.uns["spacet"].setdefault("SecAct_output", {})
+        out["ccc_SP"] = ref["ccc_SP"].assign(r=-1.0)
+        secact_spatial_ccc(adata, cell_type_col="cell_type", radius=200)
+        pd.testing.assert_frame_equal(
+            adata.uns["spacet"]["SecAct_output"]["ccc_SP"], ref["ccc_SP"]
+        )
+
     def test_velocity_plot_warns_on_mode_mismatch(self, mock_adata_secact):
         secact_signaling_velocity(
             mock_adata_secact, gene="TGFB1", signal_mode="sending"
