@@ -12,7 +12,8 @@ Pass 1 · 2026-12-04 · base `main` 8a26c75 · branch `chore/techdebt-pass-1`
   L2–L4 were checked output-identical with a before/after harness (see 4a); the whole tracked GPU
   suite ran on the final code (job 55891705: 504 passed, 22 skipped, 0 failed; log in
   /scratch/cluster_scratch/parks34/sg_techdebt_gpu/tests_gpu_55891705.out).
-- DECISION items are open (sections 1e, 3, 4b, and N1/N2 in section 7). N3 is fixed.
+- DECISION items are open (sections 1e, 3, 4b). In section 7, N1 and N2 are closed (both match R)
+  and N3 is fixed.
 
 This ledger combines a repository review (correctness) and a tech-debt scan. The scan follows the
 `techdebt` checklist: duplication, dead code, outdated patterns, smells, and missing best practice.
@@ -689,12 +690,25 @@ N1   deconvolution/secact.py (neighbour aggregation in patterns/CCC)   MEDIUM ·
      Decision Keep R's sum (2026-12-05). The density sensitivity is documented in the docstrings
               of secact_signaling_patterns and secact_spatial_ccc. No output change.
 
-N2   deconvolution/core.py (small-path malignant inference)   MEDIUM · investigate
+N2   deconvolution/core.py (small-path malignant inference)   MEDIUM · investigate · closed: warn
      Defect   On synthetic Visium with a small tumour region (seed 2, 16x16), the small-path
               malignant fraction is anti-correlated with the truth (r = -0.14). With seed 0 it is
               0.94. The likely cause is the malignant cluster choice when few spots are malignant.
      Action   Reproduce on real data with a known tumour region before changing anything; the
               synthetic tumour model is crude.
+     Finding  Root cause: R SpaCET's tumour-cluster rule (R/deconvolution.R:235-239, SpaCET
+              eed9666) requires above-average detected genes (seq_depth_diff > 0); with no
+              passing cluster it falls back to the top 5% of spots by detected genes (:350-358).
+              Python matches both. make_counts gives every spot the same depth, so
+              r(depth, tumour) ~ 0 and the rule fails by chance: seeds 2/3/5 each had one
+              cluster with a clear CNA signal (Wilcoxon p ~ 0) but depth_diff < 0, fell back,
+              and gave r = -0.14/-0.27/-0.13; seeds 0/1/4 used CNA BRCA, r = 0.94/0.89/0.93.
+     Decision Keep R's rule (2026-12-05); no output change. The automatic fallback now raises a
+              UserWarning (at the deconvolution() call) naming each signature tried and how
+              many clusters correlated with it but had below-average depth. An explicit
+              signature_type="seq_depth" does not warn.
+     Verify   TestSeqDepthFallbackWarning: seed 2 warns once (failed before), seed 0 and an
+              explicit seq_depth request do not.
 
 N3   benchmarks/synthetic.py:60,149,267   LOW · FIX · fixed 3a40db4
      Defect   np.random.seed(seed) resets the global stream (same class as M13); not in M13's list.
