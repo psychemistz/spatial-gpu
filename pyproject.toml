@@ -68,7 +68,7 @@ visualization = [
     "plotly>=5.10",
 ]
 segmentation = [
-    "cellpose>=2.0",
+    "cellpose>=2.0,<4",  # 4.x removed models.Cellpose
     "stardist>=0.8",
     "torch>=2.0",
     "torchvision>=0.15",

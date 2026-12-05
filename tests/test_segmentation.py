@@ -496,3 +496,86 @@ class TestVectorizedSegmentationKernels:
             _compute_iou_matrix_cpu(pred, gt, pred_ids, gt_ids),
             _iou_reference(pred, gt, pred_ids, gt_ids),
         )
+
+
+def _stub_cellpose(monkeypatch, version):
+    """Fake cellpose.models with the API shape of a release (no torch needed).
+
+    Shapes checked against the cellpose 3.1.1.3 and 4.2.1.1 wheels:
+    v3 has models.Cellpose whose eval returns (masks, flows, styles, diams);
+    v4 removed models.Cellpose (only CellposeModel, eval returns 3 values).
+    """
+    import sys
+    import types
+
+    masks = np.zeros((16, 16), dtype=np.int32)
+    masks[2:6, 2:6] = 1
+    masks[9:14, 8:12] = 2
+    models = types.ModuleType("cellpose.models")
+
+    class CellposeModel:
+        def __init__(self, gpu=False, pretrained_model="cpsam", model_type=None):
+            pass
+
+        def eval(self, x, **kwargs):
+            return masks, [None, None, None], None
+
+    models.CellposeModel = CellposeModel
+    if version == 3:
+
+        class Cellpose:
+            def __init__(self, gpu=False, model_type="cyto3", **kwargs):
+                self.model_type = model_type
+
+            def eval(self, x, channels=(0, 0), **kwargs):
+                flows = [np.ones((16, 16, 3)), None, np.full((16, 16), 0.5)]
+                return masks, flows, None, 12.0
+
+        models.Cellpose = Cellpose
+    pkg = types.ModuleType("cellpose")
+    pkg.models = models
+    monkeypatch.setitem(sys.modules, "cellpose", pkg)
+    monkeypatch.setitem(sys.modules, "cellpose.models", models)
+
+
+class TestCellposeApi:
+    """H15: the wrapper works with the cellpose <4 API and refuses cellpose 4."""
+
+    def test_v3_api(self, monkeypatch):
+        from spatialgpu.segmentation.models import CellposeModel
+
+        _stub_cellpose(monkeypatch, 3)
+        result = CellposeModel(device="cpu").segment(np.zeros((16, 16)))
+        assert result.n_cells == 2
+        assert result.metadata["diameter"] == 12.0
+
+    def test_v4_raises_clear_error(self, monkeypatch):
+        from spatialgpu.segmentation.models import CellposeModel
+
+        _stub_cellpose(monkeypatch, 4)
+        with pytest.raises(ImportError, match="cellpose<4"):
+            CellposeModel(device="cpu").segment(np.zeros((16, 16)))
+
+    def test_pyproject_excludes_cellpose_4(self):
+        from pathlib import Path
+
+        packaging = pytest.importorskip("packaging.requirements")
+        try:
+            import tomllib
+        except ImportError:  # Python 3.10
+            tomllib = pytest.importorskip("tomli")
+
+        repo = Path(__file__).resolve().parents[1]
+        extras = tomllib.loads((repo / "pyproject.toml").read_text())["project"][
+            "optional-dependencies"
+        ]
+        reqs = [
+            packaging.Requirement(s)
+            for extra in extras.values()
+            for s in extra
+            if s.startswith("cellpose")
+        ]
+        assert reqs
+        for req in reqs:
+            assert "3.1.1" in req.specifier
+            assert "4.0" not in req.specifier, str(req)
