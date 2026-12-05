@@ -34,6 +34,7 @@ from spatialgpu.deconvolution.visualization_secact import (
     visualize_secact_lollipop,
     visualize_secact_velocity,
 )
+from tests._gpu import skipno_gpu
 
 
 @pytest.fixture
@@ -623,6 +624,30 @@ class TestVelocityUnchanged:
             np.testing.assert_allclose(
                 val, golden[key], rtol=1e-12, atol=0, err_msg=key
             )
+
+    @skipno_gpu
+    def test_gpu_matches_cpu(self):
+        """The GPU branch of _build_weighted_matrix gives the CPU arrows."""
+        import sys
+        from pathlib import Path
+
+        import spatialgpu as sp
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from _velocity_golden import velocity_adata
+
+        out = {}
+        try:
+            for backend in ("cpu", "gpu"):
+                sp.set_backend(backend)
+                assert sp.get_backend().is_gpu_active == (backend == "gpu")
+                out[backend] = secact_signaling_velocity(
+                    velocity_adata(), gene="TGFB1", signal_mode="sending"
+                )["arrows"]
+        finally:
+            sp.set_backend("auto")
+        assert len(out["cpu"]) > 0
+        pd.testing.assert_frame_equal(out["gpu"], out["cpu"], rtol=1e-12, atol=0)
 
     def test_no_dense_expression_or_weights(self, monkeypatch):
         """Velocity reads one gene row and keeps the n x n weights sparse."""
