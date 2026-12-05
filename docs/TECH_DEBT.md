@@ -534,7 +534,9 @@ K/L, benchmark_suite, the velocity plots as pixels). The outputs after each comm
 with it (rtol 1e-12): no differences. Swapping the background pairs of one CCC direction made it
 report `ccc`, so the harness can fail. Behaviour changes, each with a test that failed first:
 L3 warns when the QP solver has not converged (never fires on the synthetic data); L4 raises on
-a missing signature file, writes 1-D and 4-D+ coordinates, recomputes the CCC filter on every call,
+a missing signature file, writes 1-D and 4-D+ coordinates, recomputes the CCC filter on every call
+(revised after N1: R reuses ccc.SP, so the filter is now reused when radius, scale_factor and the
+cell set match, see N4),
 and warns when the velocity plot's signal_mode does not match the data; L5 fixes the progress
 total. Not done: the Stage-1 "normalise" helper (the two CPM blocks normalise different inputs) and
 the .gitignore cleanup (D-L7).
@@ -674,13 +676,18 @@ finds no MEDIUM or HIGH FIX, at most 2 further passes.
 ## 7. New findings during Pass 1
 
 ```
-N1   deconvolution/secact.py (neighbour aggregation in patterns/CCC)   MEDIUM · DECISION
+N1   deconvolution/secact.py (neighbour aggregation in patterns/CCC)   MEDIUM · DECISION · closed: keep
      Defect   The Spearman filter correlates activity with expr @ W, where W is the raw RBF
               weights: a neighbour SUM, not a mean. On data with uneven density (scattered single
               cells, tissue edges), the number of neighbours can dominate the signal. In the M26
               test, a y-gradient was lost on randomly placed spots (aggregated r = 0.07, while the
               raw expression had r = 0.88).
      Question Does R's SecAct row-normalise the weights? Match R, or row-normalise (changes outputs)?
+     Finding  No. R SecAct (data2intelligence/SecAct 8d9ce83) also sums: calWeights (R/ifun.R:83-110)
+              returns raw RBF weights; SecAct.signaling.pattern computes exp_new %*% weights
+              (R/downstream.R:43) and SecAct.CCC.scST uses a 0/1 adjacency the same way (:621).
+     Decision Keep R's sum (2026-12-05). The density sensitivity is documented in the docstrings
+              of secact_signaling_patterns and secact_spatial_ccc. No output change.
 
 N2   deconvolution/core.py (small-path malignant inference)   MEDIUM · investigate
      Defect   On synthetic Visium with a small tumour region (seed 2, 16x16), the small-path
@@ -694,4 +701,15 @@ N3   benchmarks/synthetic.py:60,149,267   LOW · FIX · fixed 3a40db4
      Action   Local RandomState(seed), as in M13.
      Verify   tests/test_rng_isolation.py: the global stream is untouched (failed before); outputs
               equal tests/data/synthetic_golden.npz, recorded at the commit before the fix.
+
+N4   deconvolution/secact.py secact_spatial_ccc   LOW · R parity
+     Finding  While checking N1 against R: R's SecAct.CCC.scST reuses a stored ccc.SP
+              (R/downstream.R:623-628) and stores it after each run (:752). L4 (6d394ae) had made
+              the Python filter recompute on every call, which departs from R.
+     Decision Reuse as R does, but only when the stored ccc_SP_key (radius, scale_factor, SHA-1 of
+              the cell names) matches; a ccc_SP without a key is recomputed (2026-12-05).
+     Verify   test_ccc_filter_reused_for_same_inputs failed before; with the key check removed,
+              the changed-radius and no-key tests fail.
+     Open     R's find_neighbors caps neighbours at k = 100 per cell (R/ifun.R:65-81); the Python
+              CCC has no cap. Only matters at > 100 cells within the radius. Not changed.
 ```
