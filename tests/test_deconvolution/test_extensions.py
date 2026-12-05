@@ -1,5 +1,7 @@
 """Tests for scRNA-seq reference generation (extensions module)."""
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -110,3 +112,75 @@ class TestMalignantStatesRecorded:
         assert (
             not adata.uns["spacet"]["deconvolution"]["propMat"].index.duplicated().any()
         )
+
+
+def _malignant_sc(adata, n_per_state=30, seed=0):
+    """Two malignant states drawn from the tumour-rich spots' mean profile."""
+    from scipy import sparse
+
+    rng = np.random.default_rng(seed)
+    x = adata.X[:60]
+    profile = np.asarray(x.mean(axis=0)).ravel()
+    keep = np.argsort(profile)[::-1][:2000]
+    genes = np.asarray(adata.var_names)[keep]
+    profile = profile[keep] / profile[keep].sum()
+    blocks = []
+    for s in range(2):
+        p = profile.copy()
+        p[s * 50 : s * 50 + 50] *= 8
+        blocks.append(rng.poisson(p / p.sum() * 5000, (n_per_state, len(p))).T)
+    cells = [f"cell{i}" for i in range(2 * n_per_state)]
+    counts = pd.DataFrame(np.hstack(blocks).astype(float), index=genes, columns=cells)
+    ann = pd.DataFrame(
+        {"cellID": cells, "cellType": np.repeat(["S1", "S2"], n_per_state)}
+    )
+    assert not sparse.issparse(counts.values)
+    return counts, ann
+
+
+def _custom_malignant(adata):
+    import spatialgpu.deconvolution as spacet
+
+    sc_counts, ann = _malignant_sc(adata)
+    return spacet.deconvolution_malignant_custom_scrnaseq(
+        adata.copy(),
+        sc_counts=sc_counts,
+        sc_annotation=ann,
+        sc_lineage_tree={"Malignant": ["S1", "S2"]},
+    )
+
+
+class TestCustomScrnaseqMalignant:
+    """M3: the custom-scRNA path, pinned before its helpers were shared."""
+
+    GOLDEN = Path(__file__).resolve().parents[1] / "data" / "custom_malignant.npz"
+
+    def test_output_unchanged(self, tumour_rich_deconvolved):
+        adata = _custom_malignant(tumour_rich_deconvolved)
+        deconv = adata.uns["spacet"]["deconvolution"]
+        golden = np.load(self.GOLDEN)
+        assert list(deconv["propMat"].index) == list(golden["rows"])
+        # Solver output goes through BLAS; compare at rounding level
+        np.testing.assert_allclose(
+            deconv["propMat"].values, golden["propMat"], rtol=0, atol=1e-9
+        )
+        np.testing.assert_allclose(
+            adata.obsm["spacet_propMat"], golden["propMat"].T, rtol=0, atol=1e-9
+        )
+        assert list(deconv["malRef"]["refProfiles"].columns) == list(golden["ref_cols"])
+
+    def test_states_recorded_and_second_call_raises(self, tumour_rich_deconvolved):
+        import spatialgpu.deconvolution as spacet
+
+        adata = _custom_malignant(tumour_rich_deconvolved)
+        assert adata.uns["spacet"]["deconvolution"]["Ref"]["lineageTree"][
+            "Malignant"
+        ] == ["S1", "S2"]
+        sc_counts, ann = _malignant_sc(adata)
+        with pytest.raises(ValueError, match="multiple malignant cell states"):
+            spacet.deconvolution_malignant_custom_scrnaseq(
+                adata,
+                sc_counts=sc_counts,
+                sc_annotation=ann,
+                sc_lineage_tree={"Malignant": ["S1", "S2"]},
+            )
