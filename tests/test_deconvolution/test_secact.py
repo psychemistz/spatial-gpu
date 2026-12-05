@@ -623,3 +623,34 @@ class TestVelocityUnchanged:
             np.testing.assert_allclose(
                 val, golden[key], rtol=1e-12, atol=0, err_msg=key
             )
+
+    def test_no_dense_expression_or_weights(self, monkeypatch):
+        """Velocity reads one gene row and keeps the n x n weights sparse."""
+        import sys
+        from pathlib import Path
+
+        from scipy import sparse
+
+        import spatialgpu.deconvolution.secact as secact
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from _velocity_golden import velocity_adata
+
+        def refuse(*a, **k):
+            raise AssertionError("densified the full expression matrix")
+
+        monkeypatch.setattr(secact, "_get_expression_matrix", refuse)
+        built = []
+        orig = secact._build_weighted_matrix
+        monkeypatch.setattr(
+            secact,
+            "_build_weighted_matrix",
+            lambda *a, **k: built.append(orig(*a, **k)) or built[-1],
+        )
+        r = secact.secact_signaling_velocity(velocity_adata(), gene="TGFB1")
+        assert len(r["arrows"]) > 0
+        assert built and all(sparse.issparse(w) for w in built)
+        r = secact.secact_signaling_velocity_scst(
+            velocity_adata(), "A", "TGFB1", "B", "cell_type", radius=120
+        )
+        assert len(r["arrows"]) > 0

@@ -112,6 +112,38 @@ def _rm_duplicates(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _expression_row(
+    adata: ad.AnnData, gene: str, scale_factor: float | None = None
+) -> pd.Series | None:
+    """One gene's row of the expression matrix, without densifying it.
+
+    Same values as ``_rm_duplicates`` (and, with ``scale_factor``,
+    ``_normalize_tpm``) applied to ``_get_expression_matrix(adata)``, indexed
+    by spot. Returns None if the gene is absent.
+    """
+    names = np.asarray(_transfer_symbol(adata.var_names.tolist()))
+    hits = np.flatnonzero(names == gene)
+    if hits.size == 0:
+        return None
+    X = adata.X
+    X = X.tocsc() if sparse.issparse(X) else np.asarray(X)
+    totals = np.asarray(X.sum(axis=0), dtype=np.float64).ravel()
+    # Rows _rm_duplicates keeps: the same sort on the same totals
+    kept = np.ones(len(names), dtype=bool)
+    if pd.Index(names).duplicated().any():
+        order = pd.Series(totals).sort_values(ascending=False).index.to_numpy()
+        kept[order] = ~pd.Index(names[order]).duplicated(keep="first")
+    row_idx = hits[kept[hits]][0]
+    col = X[:, [row_idx]]
+    row = np.asarray(col.toarray() if sparse.issparse(col) else col, np.float64)
+    row = row.ravel()
+    if scale_factor is not None:
+        col_sums = np.asarray(X[:, kept].sum(axis=1), dtype=np.float64).ravel()
+        col_sums[col_sums == 0] = 1  # avoid division by zero
+        row = np.log2(row / col_sums * scale_factor + 1)
+    return pd.Series(row, index=adata.obs_names.tolist(), name=gene)
+
+
 # ---------------------------------------------------------------------------
 # 1. Activity Inference
 # ---------------------------------------------------------------------------
@@ -513,12 +545,14 @@ def _scalar1(v: np.ndarray) -> np.ndarray:
 
 def _prepare_velocity_data(
     adata: ad.AnnData,
+    gene: str,
     scale_factor: float,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Extract clipped activity z-scores and normalized expression.
+) -> tuple[pd.DataFrame, pd.Series | None]:
+    """Extract clipped activity z-scores and the gene's normalized expression.
 
-    Returns (act, expr) where act has negatives clipped to 0 and
-    expr is TPM-normalized + log2-transformed.
+    Returns (act, expr_row) where act has negatives clipped to 0 and
+    expr_row is the gene's TPM-normalized + log2-transformed row (None if
+    the gene is absent).
     """
     secact_out = _ensure_secact(adata)
     if KEY_SECRETED_PROTEIN_ACTIVITY not in secact_out:
@@ -527,85 +561,38 @@ def _prepare_velocity_data(
     act = secact_out[KEY_SECRETED_PROTEIN_ACTIVITY]["zscore"].copy()
     act = act.clip(lower=0)
 
-    expr = _get_expression_matrix(adata)
-    expr.index = _transfer_symbol(expr.index.tolist())
-    expr = _rm_duplicates(expr)
-    expr = _normalize_tpm(expr, scale_factor)
-
-    return act, expr
-
-
-def _densify_weights(weights, is_gpu: bool):
-    """Convert spatial weight matrix to dense (GPU or CPU).
-
-    Parameters
-    ----------
-    weights : sparse or dense array
-        Spatial weight matrix from ``cal_weights``.
-    is_gpu : bool
-        Whether GPU backend is active.
-
-    Returns
-    -------
-    Dense weight matrix (cupy array on GPU, numpy array on CPU).
-    """
-    if is_gpu:
-        import cupy as cp
-
-        if sparse.issparse(weights):
-            return cp.asarray(weights.toarray())
-        return cp.asarray(weights)
-
-    if sparse.issparse(weights):
-        dense_gb = weights.shape[0] * weights.shape[1] * 8 / 1e9
-        if dense_gb > 4:
-            warnings.warn(
-                f"Densifying {weights.shape} weight matrix ({dense_gb:.1f} GB). "
-                f"Consider reducing spot count.",
-                ResourceWarning,
-                stacklevel=2,
-            )
-        return weights.toarray()
-    return np.asarray(weights)
+    return act, _expression_row(adata, gene, scale_factor)
 
 
 def _build_weighted_matrix(
     gene: str,
     expr_new: pd.DataFrame,
     act_new: pd.DataFrame,
-    weights_dense,
+    weights: sparse.spmatrix,
     n_spots: int,
     is_gpu: bool,
-) -> np.ndarray:
+) -> sparse.csr_matrix:
     """Build weighted matrix: W[i,j] = weights[i,j] * expr[gene,i] * act[gene,j].
 
-    Returns a numpy (n_spots, n_spots) array regardless of backend.
+    Only the stored entries of the sparse ``weights`` are scaled (on the GPU
+    when ``is_gpu``); returns a scipy CSR matrix regardless of backend.
     """
-    if gene not in expr_new.index:
-        return np.zeros((n_spots, n_spots))
+    if gene not in expr_new.index or gene not in act_new.index:
+        return sparse.csr_matrix((n_spots, n_spots))
 
+    w = sparse.csr_matrix(weights[:n_spots, :n_spots])
+    rows = np.repeat(np.arange(n_spots), np.diff(w.indptr))
     expr_gene = expr_new.loc[gene].values
-    w_sub = weights_dense[:n_spots, :n_spots]
+    act_gene = act_new.loc[gene].values
 
     if is_gpu:
         import cupy as cp
 
-        expr_gpu = cp.asarray(expr_gene)
-        result_gpu = w_sub * expr_gpu[:, cp.newaxis]
-        if gene in act_new.index:
-            act_gpu = cp.asarray(act_new.loc[gene].values)
-            result_gpu = result_gpu * act_gpu[cp.newaxis, :]
-        else:
-            result_gpu = cp.zeros_like(result_gpu)
-        return cp.asnumpy(result_gpu)
-
-    # CPU path
-    result = w_sub * expr_gene[:, np.newaxis]
-    if gene in act_new.index:
-        result = result * act_new.loc[gene].values[np.newaxis, :]
+        data = cp.asarray(w.data) * cp.asarray(expr_gene)[cp.asarray(rows)]
+        data = cp.asnumpy(data * cp.asarray(act_gene)[cp.asarray(w.indices)])
     else:
-        result = np.zeros_like(result)
-    return result
+        data = w.data * expr_gene[rows] * act_gene[w.indices]
+    return sparse.csr_matrix((data, w.indices, w.indptr), shape=w.shape)
 
 
 def _compute_velocity_arrows(
@@ -618,7 +605,7 @@ def _compute_velocity_arrows(
 
     Parameters
     ----------
-    weights_new : ndarray (n_spots, n_spots)
+    weights_new : sparse or dense (n_spots, n_spots)
         Gene-weighted spatial matrix.
     coords : ndarray (n_spots, 2)
         Spot spatial coordinates.
@@ -643,11 +630,13 @@ def _compute_velocity_arrows(
     ]
     arrows = []
 
+    # Row i of w holds spot i's outgoing (sending) or incoming (receiving) weights
+    w = sparse.csr_matrix(weights_new if signal_mode == "sending" else weights_new.T)
+    w.sort_indices()
+
     for i in range(n_spots):
-        if signal_mode == "sending":
-            w_slice = weights_new[i, :]
-        else:
-            w_slice = weights_new[:, i]
+        w_slice = w.data[w.indptr[i] : w.indptr[i + 1]]
+        cols = w.indices[w.indptr[i] : w.indptr[i + 1]]
 
         vector_len = np.sum(w_slice)
         if vector_len == 0:
@@ -658,9 +647,9 @@ def _compute_velocity_arrows(
             continue
 
         if signal_mode == "sending":
-            neighbor_coords = coords[neighbors_mask] - coords[i]
+            neighbor_coords = coords[cols[neighbors_mask]] - coords[i]
         else:
-            neighbor_coords = coords[i] - coords[neighbors_mask]
+            neighbor_coords = coords[i] - coords[cols[neighbors_mask]]
         neighbor_values = w_slice[neighbors_mask]
 
         # Normalize each neighbor direction to unit vector
@@ -788,28 +777,29 @@ def secact_signaling_velocity(
     """
     from spatialgpu.core.backend import get_backend as _get_backend
 
-    # 1. Prepare data
-    act, expr = _prepare_velocity_data(adata, scale_factor)
+    # 1. Prepare data (only the requested gene's expression row)
+    act, expr_row = _prepare_velocity_data(adata, gene, scale_factor)
 
     spot_names = adata.obs_names.tolist()
-    common_spots = [s for s in spot_names if s in act.columns and s in expr.columns]
+    common_spots = [s for s in spot_names if s in act.columns]
     n_spots = len(common_spots)
     act_new = act[common_spots]
-    expr_new = expr[common_spots]
+    expr_new = pd.DataFrame(columns=common_spots, dtype=np.float64)
+    if expr_row is not None:
+        expr_new.loc[gene] = expr_row[common_spots]
     spot_idx = adata.obs_names.get_indexer(common_spots)
 
-    # 2. Spatial weights → dense
+    # 2. Spatial weights (sparse)
     _backend = _get_backend()
     weights = cal_weights(adata, radius=radius, sigma=sigma, diag_as_zero=True)
     weights = weights[spot_idx][:, spot_idx]
-    weights_dense = _densify_weights(weights, is_gpu=_backend.is_gpu_active)
 
     # 3. Gene-weighted matrix: W[i,j] = weights[i,j] * expr[gene,i] * act[gene,j]
     weights_new = _build_weighted_matrix(
         gene,
         expr_new,
         act_new,
-        weights_dense,
+        weights,
         n_spots,
         is_gpu=_backend.is_gpu_active,
     )
@@ -899,9 +889,7 @@ def secact_signaling_velocity_scst(
     act = secact_out[KEY_SECRETED_PROTEIN_ACTIVITY]["zscore"].copy()
     act = act.clip(lower=0)
 
-    expr = _get_expression_matrix(adata)
-    expr.index = _transfer_symbol(expr.index.tolist())
-    expr = _rm_duplicates(expr)
+    expr_row = _expression_row(adata, secreted_protein)
 
     coords = np.column_stack(
         [adata.obs["coordinate_x_um"].values, adata.obs["coordinate_y_um"].values]
@@ -920,7 +908,7 @@ def secact_signaling_velocity_scst(
     if (
         len(sender_idx) == 0
         or len(receiver_idx) == 0
-        or secreted_protein not in expr.index
+        or expr_row is None
         or secreted_protein not in act.index
     ):
         arrows = empty_arrows
@@ -949,7 +937,7 @@ def secact_signaling_velocity_scst(
 
             # Vectorised expression / activity check
             cell_names = adata.obs_names
-            expr_vals = expr.loc[secreted_protein, cell_names[s_global]].values
+            expr_vals = expr_row.loc[cell_names[s_global]].values
             act_vals = act.loc[secreted_protein, cell_names[r_global]].values
             valid = (expr_vals > 0) & (act_vals > 0)
 
