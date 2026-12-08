@@ -727,7 +727,7 @@ N4   deconvolution/secact.py secact_spatial_ccc   LOW · R parity
      Open     R's find_neighbors caps neighbours at k = 100 per cell (R/ifun.R:65-81); the Python
               CCC has no cap. Only matters at > 100 cells within the radius. Not changed.
 
-N5   graph/neighbors.py knn_graph   MEDIUM · DECISION (found 2026-12-08 while checking D-M6)
+N5   graph/neighbors.py knn_graph   MEDIUM · DECISION · resolved 2106dba
      Finding  squidpy's generic kNN graph is directed: each cell has exactly n_neighs out-edges
               (not symmetric). spatialgpu symmetrises it (union of both directions): on 200
               random cells with n_neighs=6, squidpy has 1200 edges, ours 1446 (6-12 per cell);
@@ -736,4 +736,16 @@ N5   graph/neighbors.py knn_graph   MEDIUM · DECISION (found 2026-12-08 while c
               squidpy for kNN graphs.
      Question Keep the symmetric graph (document it), or match squidpy's directed graph (changes
               all kNN-based results and the GPU path)?
+     Evidence On 2,000 cells with a dense cluster (squidpy 1.8.4, still directed), nhood
+              enrichment z-scores from the two graphs correlate at 0.999 with the same signs; the
+              directed graph gives an asymmetric z matrix (A->B -20.9, B->A -23.0).
+     Decision Offer both (2026-12-08); default directed as squidpy (spatial_neighbors is
+              documented as a squidpy drop-in). spatial_neighbors/knn_graph gain symmetric=False;
+              symmetric=True restores the previous union graph. Changes every default kNN-based
+              result (nhood_enrichment, interaction_matrix, centrality inputs). The radius graph
+              is unchanged (symmetric either way). The RNG golden pins symmetric=True, the graph
+              its values were recorded on.
+     Verify   TestKnnDirection: default has exactly k out-edges and is asymmetric; symmetric=True
+              equals the union of both directions (connectivities and distances); graph,
+              distances and interaction_matrix equal squidpy's. All three failed before.
 ```
