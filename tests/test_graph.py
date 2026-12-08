@@ -593,3 +593,40 @@ def test_ripley_small_categories_give_nan_with_warning():
     for cat in ("Solo", "Empty"):
         assert np.isnan(stats[cat]["observed"]).all()
         assert len(stats[cat]["observed"]) == 5
+
+
+class TestRipleyNullWindow:
+    """D-M4: each category's null is drawn in the tissue window (as squidpy),
+    not in the category's own bounding box."""
+
+    @staticmethod
+    def _adata():
+        import anndata as ad
+        import pandas as pd
+
+        rng = np.random.default_rng(0)
+        n_bg, n_a = 300, 60
+        bg = rng.uniform(0, 100, (n_bg, 2))  # the tissue
+        a = rng.uniform(0, 15, (n_a, 2))  # category A: random inside one corner
+        adata = ad.AnnData(
+            X=np.zeros((n_bg + n_a, 1)),
+            obs=pd.DataFrame(index=[f"c{i}" for i in range(n_bg + n_a)]),
+        )
+        adata.obsm["spatial"] = np.vstack([bg, a])
+        adata.obs["cat"] = pd.Categorical(["bg"] * n_bg + ["A"] * n_a)
+        return adata
+
+    def test_corner_category_is_clustered(self):
+        import spatialgpu as sp
+
+        out = sp.graph.ripley(
+            self._adata(),
+            cluster_key="cat",
+            mode="L",
+            radii=np.linspace(0, 10, 11),
+            n_simulations=20,
+            seed=0,
+            copy=True,
+        )["stats"]["A"]
+        # Against the tissue window the corner cluster is far above the null
+        assert (out["observed"][3:] > out["simulated_hi"][3:]).all()

@@ -125,6 +125,7 @@ def ripley(
                 radii,
                 mode,
                 area,
+                (mins, maxs),
                 n_simulations,
                 seed,
                 backend.is_gpu_active,
@@ -144,6 +145,7 @@ def ripley(
             radii,
             mode,
             area,
+            (mins, maxs),
             n_simulations,
             seed,
             backend.is_gpu_active,
@@ -169,19 +171,25 @@ def _compute_ripley(
     radii: NDArray,
     mode: str,
     area: float,
+    window: tuple[NDArray, NDArray],
     n_simulations: int,
     seed: int | None,
     use_gpu: bool,
     show_progress: bool,
 ) -> dict:
-    """Compute Ripley statistics for a set of coordinates."""
+    """Compute Ripley statistics for a set of coordinates.
+
+    ``window`` (mins, maxs) is the tissue bounding box: ``area`` is its area
+    and the null points are drawn in it, for every category (as squidpy draws
+    them in its tissue window), not in the category's own bounding box.
+    """
     if use_gpu:
         return _compute_ripley_gpu(
-            coords, radii, mode, area, n_simulations, seed, show_progress
+            coords, radii, mode, area, window, n_simulations, seed, show_progress
         )
     else:
         return _compute_ripley_cpu(
-            coords, radii, mode, area, n_simulations, seed, show_progress
+            coords, radii, mode, area, window, n_simulations, seed, show_progress
         )
 
 
@@ -190,6 +198,7 @@ def _compute_ripley_gpu(
     radii: NDArray,
     mode: str,
     area: float,
+    window: tuple[NDArray, NDArray],
     n_simulations: int,
     seed: int | None,
     show_progress: bool,
@@ -222,8 +231,8 @@ def _compute_ripley_gpu(
     if show_progress:
         iterator = tqdm(iterator, desc=f"Computing {mode} envelope")
 
-    mins = to_cpu(coords_gpu.min(axis=0))
-    maxs = to_cpu(coords_gpu.max(axis=0))
+    # Tissue window, in float32 like the coordinates on the GPU
+    mins, maxs = (np.asarray(w, dtype=np.float32) for w in window)
 
     for _ in iterator:
         # Generate random points in bounding box
@@ -271,6 +280,7 @@ def _compute_ripley_cpu(
     radii: NDArray,
     mode: str,
     area: float,
+    window: tuple[NDArray, NDArray],
     n_simulations: int,
     seed: int | None,
     show_progress: bool,
@@ -294,8 +304,7 @@ def _compute_ripley_cpu(
 
     # Simulation envelope
     sim_stats = []
-    mins = coords.min(axis=0)
-    maxs = coords.max(axis=0)
+    mins, maxs = window  # tissue window
 
     iterator = range(n_simulations)
     if show_progress:
