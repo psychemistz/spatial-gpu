@@ -61,6 +61,7 @@ def test_backend_restored_between_tests_part2():
 # Import name -> acceptable distribution names (first match is enough)
 _DIST_FOR_IMPORT = {
     "sklearn": ["scikit-learn"],
+    "skimage": ["scikit-image"],
     "cupy": ["cupy-cuda12x", "cupy-cuda11x"],
     "cupyx": ["cupy-cuda12x", "cupy-cuda11x"],
     "cuml": ["cuml-cu12", "cuml-cu11"],
@@ -103,3 +104,46 @@ def test_every_third_party_import_is_declared():
         if not any(d in declared for d in _DIST_FOR_IMPORT.get(m, [m.lower()]))
     )
     assert not missing, f"imported but not declared in pyproject.toml: {missing}"
+
+
+def test_config_reserved_fields_documented():
+    """D-M5: a config field's docstring says "Reserved" exactly when no
+    spatial-gpu code reads it (keeps the documentation honest as fields get
+    wired up)."""
+    import ast
+    import re
+
+    src = (REPO / "spatialgpu" / "core" / "config.py").read_text()
+    code = "\n".join(
+        p.read_text()
+        for p in (REPO / "spatialgpu").rglob("*.py")
+        if p.name != "config.py"
+    )
+    sections = {
+        "GPUConfig": "gpu",
+        "ComputeConfig": "compute",
+        "GraphConfig": "graph",
+        "SegmentationConfig": "segmentation",
+    }
+    mismatched = []
+    for cls in ast.parse(src).body:
+        if not isinstance(cls, ast.ClassDef) or cls.name not in sections:
+            continue
+        doc = ast.get_docstring(cls)
+        methods = "\n".join(
+            ast.unparse(n) for n in cls.body if isinstance(n, ast.FunctionDef)
+        )
+        for stmt in cls.body:
+            if not isinstance(stmt, ast.AnnAssign):
+                continue
+            name = stmt.target.id
+            entry = re.search(rf"^{name} :.*\n((?:    .*\n?)*)", doc, re.M)
+            assert entry, f"{cls.name}.{name} is not documented"
+            reserved = "Reserved:" in entry.group(1)
+            read = bool(
+                re.search(rf"\.{sections[cls.name]}\.{name}\b", code)
+                or re.search(rf"\bself\.{name}\b", methods)
+            )
+            if reserved == read:
+                mismatched.append(f"{cls.name}.{name} (reserved={reserved})")
+    assert not mismatched, mismatched
