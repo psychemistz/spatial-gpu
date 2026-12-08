@@ -86,3 +86,36 @@ def write_visium_dir(counts: pd.DataFrame, path: Path) -> Path:
     with open(spatial_dir / "scalefactors_json.json", "w") as f:
         json.dump({"tissue_hires_scalef": 0.2, "tissue_lowres_scalef": 0.05}, f)
     return path
+
+
+def add_subclones(
+    counts: pd.DataFrame,
+    spots: list[str],
+    n_genes: int = 100,
+    fold: float = 10.0,
+    rank_start: int = 200,
+    seed: int = 0,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Split ``spots`` into two subclones of equal size, each with its own
+    block of ``n_genes`` genes boosted ``fold`` x (extra Poisson counts).
+
+    The blocks are consecutive genes ranked from ``rank_start`` by mean over
+    ``spots``: the very top genes would inflate library size, and their
+    spot-to-spot mixture variance would hide the shift. Symmetric blocks keep
+    both subclones equally "malignant" to Stage 1.
+
+    Returns (new counts, spots of the second subclone = first half of spots).
+    """
+    rng = np.random.default_rng(seed)
+    out = counts.copy()
+    half = len(spots) // 2
+    second, first = list(spots[:half]), list(spots[half:])
+    ranked = out[spots].mean(axis=1).sort_values(ascending=False, kind="stable")
+    blocks = (
+        ranked.index[rank_start : rank_start + n_genes],
+        ranked.index[rank_start + n_genes : rank_start + 2 * n_genes],
+    )
+    for block, cells in zip(blocks, (second, first)):
+        base = out.loc[block, cells].to_numpy()
+        out.loc[block, cells] = base + rng.poisson(base * (fold - 1))
+    return out, second

@@ -17,10 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
-from scipy import sparse, stats
-from scipy.cluster.hierarchy import fcluster, linkage
-from scipy.spatial.distance import squareform
-from sklearn.metrics import silhouette_samples
+from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
 from spatialgpu.core.array_utils import filter_zero_genes, to_dense_float64
@@ -768,59 +765,21 @@ def _cluster_malignant_spots(
     mal_spots: np.ndarray,
     cpm_mal: np.ndarray,
 ) -> tuple[list[str], pd.Series]:
-    """Cluster malignant spots via HVG + PCA + hierarchical clustering.
+    """Cluster malignant spots as R's SpaCET.deconvolution.malignant does.
 
-    Uses scanpy for preprocessing, Ward's linkage on correlation distance,
-    and silhouette analysis to pick the optimal number of clusters (k=2..9).
+    MUDAN normalizeVariance + log10 + PCs of the overdispersed genes, hclust
+    ward.D on 1 - cor, k in 2:9 by the highest mean silhouette, states
+    lettered in cutree order (see :func:`mudan_cluster_max_silhouette`).
 
     Returns
     -------
     tuple of (states sorted list, content Series mapping spots to state letters).
     """
-    import scanpy as sc
+    from spatialgpu.deconvolution.mudan import mudan_cluster_max_silhouette
 
     logger.info("Clustering malignant spots.")
 
-    # Create temporary AnnData for scanpy processing (spots x genes)
-    if sparse.issparse(counts_mal):
-        adata_tmp = sc.AnnData(X=counts_mal.T.tocsr())
-    else:
-        adata_tmp = sc.AnnData(X=counts_mal.T.copy())
-    adata_tmp.var_names = pd.Index(gene_names)
-    adata_tmp.obs_names = pd.Index(mal_spots)
-
-    # Variance normalization + HVG + PCA (MUDAN equivalent)
-    sc.pp.normalize_total(adata_tmp, target_sum=1e4)
-    sc.pp.log1p(adata_tmp)
-    n_hvg = min(3000, len(gene_names))
-    sc.pp.highly_variable_genes(adata_tmp, n_top_genes=n_hvg)
-    adata_tmp = adata_tmp[:, adata_tmp.var.highly_variable].copy()
-    sc.pp.scale(adata_tmp, max_value=10)
-    n_comps = min(30, adata_tmp.shape[1] - 1)
-    sc.tl.pca(adata_tmp, n_comps=n_comps)
-    pcs = adata_tmp.obsm["X_pca"]
-
-    # Hierarchical clustering with Ward's method on correlation distance
-    corr_matrix = np.corrcoef(pcs)
-    corr_matrix = np.clip(corr_matrix, -1, 1)
-    dist_matrix = 1 - corr_matrix
-    np.fill_diagonal(dist_matrix, 0)
-    dist_matrix = np.maximum(dist_matrix, 0)
-
-    condensed = squareform(dist_matrix, checks=False)
-    Z = linkage(condensed, method="ward")
-
-    # Silhouette analysis for k=2:9 — use MAX silhouette (not max decrease)
-    cluster_numbers = list(range(2, 10))
-    sil_scores: list[float] = []
-    for k in cluster_numbers:
-        labels = fcluster(Z, t=k, criterion="maxclust")
-        sil = silhouette_samples(dist_matrix, labels, metric="precomputed")
-        sil_scores.append(float(np.mean(sil)))
-
-    max_n = cluster_numbers[int(np.argmax(sil_scores))]
-
-    clustering_raw = fcluster(Z, t=max_n, criterion="maxclust")
+    clustering_raw = mudan_cluster_max_silhouette(counts_mal, n_pcs=30)
     # Convert numeric cluster labels to letters (A, B, C, ...)
     clustering_letters = np.array(
         [string.ascii_uppercase[c - 1] for c in clustering_raw]
