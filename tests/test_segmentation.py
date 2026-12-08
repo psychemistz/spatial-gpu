@@ -601,3 +601,40 @@ def test_segment_batch_progress_total(monkeypatch, n_images, n_batches):
     results = segmenter.segment_batch(images, batch_size=4)
     assert len(results) == n_images
     assert totals == [n_batches]
+
+
+class TestCircularity:
+    """D-M7: circularity uses a proper perimeter estimate (skimage regionprops),
+    so values lie in [0, 1]; the pixel-count perimeter gave disks ~1.26."""
+
+    @staticmethod
+    def _masks():
+        n = 200
+        yy, xx = np.ogrid[:n, :n]
+        masks = np.zeros((n, n), dtype=int)
+        masks[(yy - 50) ** 2 + (xx - 50) ** 2 <= 20**2] = 3  # disk r=20
+        masks[120:160, 120:160] = 7  # 40x40 square
+        masks[20:30, 110:190] = 5  # 10x80 rectangle
+        return masks
+
+    def test_known_shapes(self):
+        from spatialgpu.segmentation.utils import compute_circularity
+
+        circ = compute_circularity(self._masks(), np.array([3, 7, 5]))
+        disk, square, rect = circ
+        assert 0.85 < disk <= 1.0
+        assert abs(square - np.pi / 4) < 0.06
+        assert rect < 0.4
+        assert ((circ >= 0) & (circ <= 1)).all()
+
+    def test_follows_cell_id_order_and_missing_ids(self):
+        from spatialgpu.segmentation.utils import compute_circularity
+
+        masks = self._masks()
+        a = compute_circularity(masks, np.array([3, 7, 5]))
+        b = compute_circularity(masks, np.array([5, 99, 3]))
+        assert b[0] == a[2] and b[2] == a[0]
+        assert b[1] == 0.0  # absent id
+        np.testing.assert_array_equal(
+            compute_circularity(masks), compute_circularity(masks, np.array([3, 5, 7]))
+        )

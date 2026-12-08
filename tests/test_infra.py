@@ -61,6 +61,7 @@ def test_backend_restored_between_tests_part2():
 # Import name -> acceptable distribution names (first match is enough)
 _DIST_FOR_IMPORT = {
     "sklearn": ["scikit-learn"],
+    "skimage": ["scikit-image"],
     "cupy": ["cupy-cuda12x", "cupy-cuda11x"],
     "cupyx": ["cupy-cuda12x", "cupy-cuda11x"],
     "cuml": ["cuml-cu12", "cuml-cu11"],
