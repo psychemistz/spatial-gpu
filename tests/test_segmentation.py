@@ -638,3 +638,59 @@ class TestCircularity:
         np.testing.assert_array_equal(
             compute_circularity(masks), compute_circularity(masks, np.array([3, 5, 7]))
         )
+
+
+def _stub_stardist(monkeypatch, seen):
+    """Fake stardist.models.StarDist2D that records the image it gets."""
+    import sys
+    import types
+
+    class StarDist2D:
+        @classmethod
+        def from_pretrained(cls, name):
+            return cls()
+
+        def predict_instances(self, image, **kwargs):
+            seen.append(np.array(image, copy=True))
+            labels = np.zeros(image.shape[:2], dtype=np.int32)
+            labels[1:4, 1:4] = 1
+            return labels, {"prob": None}
+
+    models = types.ModuleType("stardist.models")
+    models.StarDist2D = StarDist2D
+    pkg = types.ModuleType("stardist")
+    pkg.models = models
+    monkeypatch.setitem(sys.modules, "stardist", pkg)
+    monkeypatch.setitem(sys.modules, "stardist.models", models)
+
+
+class TestStarDistNormalisation:
+    """D-M8: every input is percentile-normalised (csbdeep's 1-99.8 default),
+    including float32 outside 0-1, which used to be passed through as is."""
+
+    @staticmethod
+    def _expected(x):
+        x = x.astype(np.float32)
+        lo, hi = np.percentile(x, 1), np.percentile(x, 99.8)
+        return (x - lo) / (hi - lo + 1e-20)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.uint16, np.float64])
+    def test_input_is_percentile_normalised(self, monkeypatch, dtype):
+        from spatialgpu.segmentation.models import StarDistModel
+
+        seen = []
+        _stub_stardist(monkeypatch, seen)
+        rng = np.random.default_rng(0)
+        image = (rng.gamma(2.0, 300.0, (32, 32)) + 50).astype(dtype)
+        StarDistModel(device="cpu").segment(image)
+        assert seen[0].dtype == np.float32
+        np.testing.assert_allclose(seen[0], self._expected(image), rtol=1e-5, atol=1e-6)
+
+    def test_normalize_false_passes_image_through(self, monkeypatch):
+        from spatialgpu.segmentation.models import StarDistModel
+
+        seen = []
+        _stub_stardist(monkeypatch, seen)
+        image = np.linspace(0, 1, 64, dtype=np.float32).reshape(8, 8)
+        StarDistModel(device="cpu").segment(image, normalize=False)
+        np.testing.assert_array_equal(seen[0], image)

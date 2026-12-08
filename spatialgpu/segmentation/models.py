@@ -217,6 +217,7 @@ class StarDistModel(BaseSegmentationModel):
         channels: list[int] | None = None,
         prob_thresh: float = 0.5,
         nms_thresh: float = 0.4,
+        normalize: bool = True,
         **kwargs,
     ) -> SegmentationResult:
         """
@@ -234,6 +235,11 @@ class StarDistModel(BaseSegmentationModel):
             Probability threshold for cell detection.
         nms_thresh
             Non-maximum suppression threshold.
+        normalize
+            Percentile-normalise the image (1st to 99.8th percentile mapped to
+            0-1, csbdeep's ``normalize`` default that StarDist models expect),
+            whatever its dtype or range. Set False for an image that is
+            already normalised.
         **kwargs
             Additional StarDist parameters.
 
@@ -244,11 +250,10 @@ class StarDistModel(BaseSegmentationModel):
         """
         model = self._get_model()
 
-        # Normalize image
-        if image.dtype != np.float32:
-            image = image.astype(np.float32)
-            if image.max() > 1:
-                image = image / image.max()
+        # Normalise every input (float32 outside 0-1 used to pass through)
+        image = np.asarray(image, dtype=np.float32)
+        if normalize:
+            image = _percentile_normalize(image)
 
         # Run StarDist
         labels, details = model.predict_instances(
@@ -389,3 +394,12 @@ class EnsembleModel(BaseSegmentationModel):
 
         labeled, _ = ndimage.label(intersection)
         return labeled
+
+
+def _percentile_normalize(
+    x: NDArray, pmin: float = 1.0, pmax: float = 99.8, eps: float = 1e-20
+) -> NDArray:
+    """csbdeep.utils.normalize(x, pmin, pmax) over the whole image, float32."""
+    lo = np.percentile(x, pmin)
+    hi = np.percentile(x, pmax)
+    return ((x - lo) / (hi - lo + eps)).astype(np.float32)
