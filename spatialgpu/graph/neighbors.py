@@ -12,6 +12,8 @@ import numpy as np
 from scipy import sparse
 from scipy.spatial import Delaunay
 
+from spatialgpu.core._deprecation import warn_ignored
+
 if TYPE_CHECKING:
     import anndata as ad
     from numpy.typing import NDArray
@@ -163,6 +165,7 @@ def knn_graph(
     set_diag
         Set diagonal to 1
     return_distance
+        Deprecated and ignored; passing it warns.
         Also return distance matrix
 
     Returns
@@ -172,6 +175,7 @@ def knn_graph(
     distances
         Distance matrix (sparse CSR)
     """
+    warn_ignored("knn_graph", "return_distance", return_distance, True)
     from spatialgpu.core.backend import get_backend
 
     backend = get_backend()

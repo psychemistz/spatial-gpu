@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     import pandas as pd
     from numpy.typing import NDArray
 
+from spatialgpu.core._deprecation import warn_ignored
 from spatialgpu.segmentation.core import SegmentationResult
 
 
@@ -41,6 +42,7 @@ def segment_transcripts(
     y_col
         Column name for y coordinates.
     gene_col
+        Deprecated and ignored; passing it warns.
         Column name for gene identifiers.
     pixel_size
         Conversion factor from transcript coordinates to pixels.
@@ -60,6 +62,7 @@ def segment_transcripts(
     ... )
     >>> assigned.groupby("cell_id")[gene_col].count()
     """
+    warn_ignored("segment_transcripts", "gene_col", gene_col, "gene")
     from spatialgpu.core.backend import get_backend
 
     backend = get_backend()
@@ -133,6 +136,7 @@ def assign_transcripts_to_cells(
     Parameters
     ----------
     adata
+        Deprecated and ignored; passing it warns.
         Existing AnnData or None to create new.
     transcripts
         DataFrame with transcript coordinates and gene information.
@@ -163,6 +167,7 @@ def assign_transcripts_to_cells(
     ...     x_col="x_um", y_col="y_um", gene_col="gene"
     ... )
     """
+    warn_ignored("assign_transcripts_to_cells", "adata", adata, None)
     import anndata as ad
     from scipy import sparse
 
@@ -175,7 +180,6 @@ def assign_transcripts_to_cells(
         segmentation,
         x_col=x_col,
         y_col=y_col,
-        gene_col=gene_col,
         pixel_size=pixel_size,
     )
 

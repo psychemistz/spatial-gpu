@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 from scipy import sparse
 
+from spatialgpu.core._deprecation import warn_ignored
+
 if TYPE_CHECKING:
     import anndata as ad
     from numpy.typing import NDArray
@@ -29,6 +31,7 @@ def get_spatial_coords(
     spatial_key
         Key in `adata.obsm` containing spatial coordinates.
     library_id
+        Deprecated and ignored; passing it warns.
         Library ID for Visium data (if applicable).
 
     Returns
@@ -41,6 +44,7 @@ def get_spatial_coords(
     KeyError
         If spatial coordinates not found.
     """
+    warn_ignored("get_spatial_coords", "library_id", library_id, None)
     # Try obsm first
     if spatial_key in adata.obsm:
         return np.array(adata.obsm[spatial_key])

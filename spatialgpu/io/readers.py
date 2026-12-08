@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from spatialgpu.core._deprecation import warn_ignored
 from spatialgpu.deconvolution._keys import UNS_TRANSCRIPTS_FILE
 
 if TYPE_CHECKING:
@@ -272,6 +273,7 @@ def read_merscope(
     path
         Path to MERSCOPE output directory.
     region
+        Deprecated and ignored; passing it warns.
         Specific region to load.
     spatial_key
         Key for spatial coordinates.
@@ -285,6 +287,7 @@ def read_merscope(
     --------
     >>> adata = sp.io.read_merscope("path/to/merscope_output")
     """
+    warn_ignored("read_merscope", "region", region, None)
     import anndata as ad
     from scipy import sparse
 
@@ -392,12 +395,14 @@ def read_spatial_csv(
     coord_file
         Path to coordinates CSV. If None, assumes coordinates in count_file.
     gene_col
+        Deprecated and ignored; passing it warns.
         Column name for genes (if long format).
     x_col
         Column name for x coordinates.
     y_col
         Column name for y coordinates.
     cell_col
+        Deprecated and ignored; passing it warns.
         Column name for cell IDs.
     spatial_key
         Key for spatial coordinates.
@@ -413,6 +418,8 @@ def read_spatial_csv(
     ...     "counts.csv", coord_file="coordinates.csv"
     ... )
     """
+    warn_ignored("read_spatial_csv", "gene_col", gene_col, "gene")
+    warn_ignored("read_spatial_csv", "cell_col", cell_col, None)
     import anndata as ad
     from scipy import sparse
 

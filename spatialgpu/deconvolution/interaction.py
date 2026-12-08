@@ -21,6 +21,7 @@ import pandas as pd
 from scipy import sparse, stats
 from scipy.spatial.distance import cdist
 
+from spatialgpu.core._deprecation import warn_ignored
 from spatialgpu.core.array_utils import ensure_dense
 from spatialgpu.deconvolution._keys import (
     KEY_CCI,
@@ -206,6 +207,7 @@ def cci_lr_network_score(
     adata : AnnData
         Spatial transcriptomics AnnData with raw counts.
     n_jobs : int
+        Deprecated and ignored; passing it warns.
         Number of parallel jobs (currently used for future extension).
 
     Returns
@@ -215,6 +217,7 @@ def cci_lr_network_score(
             (3, n_spots) matrix with rows: Raw_expr, Network_Score,
             Network_Score_pv.
     """
+    warn_ignored("cci_lr_network_score", "n_jobs", n_jobs, 1)
     # Get counts (spots x genes) and transpose to genes x spots
     X = adata.X
     if sparse.issparse(X):
