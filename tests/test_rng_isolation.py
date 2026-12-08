@@ -51,7 +51,9 @@ def test_malignant_states_unchanged():
     # The clustering/solvers go through BLAS, whose rounding differs between
     # CPU models (max ~5e-12 seen on a GPU node vs the login node). The RNG
     # change must not alter the result, so compare at rounding level; the
-    # RNG-only outputs above stay bit-identical.
+    # RNG-only outputs above stay bit-identical. This array was re-recorded
+    # for D-M3 (R's MUDAN clustering, two-subclone data): see
+    # GOLDEN["malignant_states_commit"]; the others are from base_commit.
     np.testing.assert_allclose(
         malignant_states(), GOLDEN["malignant_states"], rtol=0, atol=1e-9
     )

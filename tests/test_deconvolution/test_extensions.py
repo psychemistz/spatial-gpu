@@ -89,13 +89,40 @@ def tumour_rich_deconvolved(tmp_path_factory):
     return spacet.deconvolution(adata, cancer_type="BRCA")
 
 
+@pytest.fixture(scope="module")
+def subclonal_deconvolved(tmp_path_factory):
+    """As tumour_rich_deconvolved, with two tumour subclones (30 spots each)."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from _synthetic_visium import (
+        add_subclones,
+        make_counts,
+        make_truth,
+        write_visium_dir,
+    )
+
+    import spatialgpu.deconvolution as spacet
+
+    truth = make_truth(n_rows=10, n_cols=10, seed=1)
+    mal = np.where(np.arange(truth.shape[1]) < 60, 0.85, 0.05)
+    truth.iloc[1:] = truth.iloc[1:].div(truth.iloc[1:].sum(), axis=1) * (1 - mal)
+    truth.loc["Malignant"] = mal
+    tumour = list(truth.columns[:60])
+    counts, second = add_subclones(make_counts(truth, seed=1), tumour)
+    d = write_visium_dir(counts, tmp_path_factory.mktemp("v"))
+    adata = spacet.quality_control(spacet.create_spacet_object_10x(str(d)))
+    return spacet.deconvolution(adata, cancer_type="BRCA"), tumour, second
+
+
 class TestMalignantStatesRecorded:
     """H2: malignant states are recorded so a second call is refused."""
 
-    def test_states_recorded_in_lineage_tree(self, tumour_rich_deconvolved):
+    def test_states_recorded_in_lineage_tree(self, subclonal_deconvolved):
         import spatialgpu.deconvolution as spacet
 
-        adata = spacet.deconvolution_malignant(tumour_rich_deconvolved.copy())
+        adata = spacet.deconvolution_malignant(subclonal_deconvolved[0].copy())
         deconv = adata.uns["spacet"]["deconvolution"]
         states = [
             i for i in deconv["propMat"].index if i.startswith("Malignant cell state")
@@ -103,10 +130,27 @@ class TestMalignantStatesRecorded:
         assert len(states) >= 2
         assert deconv["Ref"]["lineageTree"]["Malignant"] == states
 
-    def test_second_call_raises_instead_of_duplicating(self, tumour_rich_deconvolved):
+    def test_states_recover_planted_subclones(self, subclonal_deconvolved):
+        """D-M3: two planted subclones give two states, each dominant in its
+        own spots."""
         import spatialgpu.deconvolution as spacet
 
-        adata = spacet.deconvolution_malignant(tumour_rich_deconvolved.copy())
+        adata, tumour, second = subclonal_deconvolved
+        prop = spacet.deconvolution_malignant(adata.copy()).uns["spacet"][
+            "deconvolution"
+        ]["propMat"]
+        states = [i for i in prop.index if i.startswith("Malignant cell state")]
+        assert states == ["Malignant cell state A", "Malignant cell state B"]
+        first = [s for s in tumour if s not in second]
+        a, b = prop.loc[states[0]], prop.loc[states[1]]
+        # The first spot is in `second`, so cutree order names that subclone A
+        assert a[second].mean() > 3 * a[first].mean()
+        assert b[first].mean() > 3 * b[second].mean()
+
+    def test_second_call_raises_instead_of_duplicating(self, subclonal_deconvolved):
+        import spatialgpu.deconvolution as spacet
+
+        adata = spacet.deconvolution_malignant(subclonal_deconvolved[0].copy())
         with pytest.raises(ValueError, match="multiple malignant cell states"):
             spacet.deconvolution_malignant(adata)
         assert (
@@ -186,3 +230,117 @@ class TestCustomScrnaseqMalignant:
                 sc_annotation=ann,
                 sc_lineage_tree={"Malignant": ["S1", "S2"]},
             )
+
+
+def _r_ward_d_partitions(dist, ks):
+    """Naive R hclust(method="ward.D") on raw distances (Lance-Williams), cut
+    at each k. Returns {k: list of frozensets of observation indices}."""
+    n = len(dist)
+    d = {(i, j): dist[i, j] for i in range(n) for j in range(i + 1, n)}
+    members = {i: {i} for i in range(n)}
+    out = {}
+    while len(members) > 1:
+        if len(members) in ks:
+            out[len(members)] = [frozenset(m) for m in members.values()]
+        (i, j), _ = min(d.items(), key=lambda kv: kv[1])
+        ni, nj = len(members[i]), len(members[j])
+        for k in members:
+            if k in (i, j):
+                continue
+            nk = len(members[k])
+            dki = d[tuple(sorted((k, i)))]
+            dkj = d[tuple(sorted((k, j)))]
+            d[tuple(sorted((k, i)))] = (
+                (ni + nk) * dki + (nj + nk) * dkj - nk * d[(i, j)]
+            ) / (ni + nj + nk)
+        members[i] |= members.pop(j)
+        d = {key: v for key, v in d.items() if j not in key}
+    return out
+
+
+def _clustering_counts(kind, seed):
+    """genes x spots: "groups" = 3 planted groups; "noise" = no structure,
+    per-spot gamma(0.5) gene noise (where ward.D vs ward.D2 and cutree vs
+    fcluster numbering give different answers; seeds found by search)."""
+    rng = np.random.default_rng(seed)
+    n_genes, n_spots = 400, 45
+    if kind == "groups":
+        groups = np.repeat([0, 1, 2], 15)
+        rng.shuffle(groups)
+    base = rng.gamma(2.0, 2.0, n_genes)
+    counts = np.empty((n_genes, n_spots))
+    for s in range(n_spots):
+        if kind == "groups":
+            mu = base.copy()
+            mu[groups[s] * 40 : groups[s] * 40 + 40] *= 6
+        else:
+            mu = base * rng.gamma(0.5, 2.0, n_genes)
+        counts[:, s] = rng.poisson(mu)
+    return counts
+
+
+class TestMalignantClusteringMatchesR:
+    """D-M3: states follow R's deconvolution.malignant clustering: MUDAN
+    normalizeVariance + log10 + PCs, hclust ward.D on 1 - cor, k in 2:9 by
+    the highest mean silhouette, states lettered in cutree (first-appearance)
+    order."""
+
+    @pytest.mark.parametrize(
+        "kind, seed",
+        [
+            ("groups", 4),
+            ("noise", 24),  # ward.D2 would give a different answer
+            ("noise", 1),  # scipy's fcluster numbering would differ
+        ],
+    )
+    def test_partition_k_and_letters(self, kind, seed):
+        from sklearn.metrics import silhouette_score
+
+        from spatialgpu.deconvolution import mudan
+        from spatialgpu.deconvolution.extensions import _cluster_malignant_spots
+
+        counts = _clustering_counts(kind, seed)
+        n_genes, n_spots = counts.shape
+        genes = np.array([f"g{i}" for i in range(n_genes)])
+        spots = np.array([f"s{i}" for i in range(n_spots)])
+
+        # Expected, from the R recipe with an independent ward.D
+        norm, ods, _ = mudan._normalize_variance_python(
+            mudan.sparse.csc_matrix(counts), 5, 0.05
+        )
+        assert len(ods) > 0
+        logm = norm.copy()
+        logm.data = np.log10(logm.data + 1)
+        pcs = mudan._get_pcs(logm[ods, :], n_pcs=30)
+        dist = np.maximum(1 - np.clip(np.corrcoef(pcs), -1, 1), 0)
+        np.fill_diagonal(dist, 0)
+        parts = _r_ward_d_partitions(dist, set(range(2, 10)))
+
+        def labels_of(part):
+            lab = np.empty(n_spots, dtype=int)
+            # cutree numbering: clusters in order of their first observation
+            for c, m in enumerate(sorted(part, key=min)):
+                lab[list(m)] = c
+            return lab
+
+        sil = {
+            k: silhouette_score(dist, labels_of(p), metric="precomputed")
+            for k, p in parts.items()
+        }
+        k_best = max(range(2, 10), key=lambda k: (sil[k], -k))
+        expected = np.array(list("ABCDEFGHI"))[labels_of(parts[k_best])]
+
+        states, content = _cluster_malignant_spots(counts, genes, spots, None)
+        assert states == sorted(set(expected))
+        assert list(content.index) == list(spots)
+        np.testing.assert_array_equal(content.values, expected)
+        assert content.iloc[0] == "A"
+
+
+def test_uniform_tumour_raises_clear_error(tumour_rich_deconvolved):
+    """D-M3: one homogeneous tumour profile has no overdispersed genes; R's
+    getPcs fails there too. Say so instead of a scipy distance error."""
+    import spatialgpu.deconvolution as spacet
+
+    with pytest.raises(ValueError, match="overdispersed"):
+        spacet.deconvolution_malignant(tumour_rich_deconvolved.copy())

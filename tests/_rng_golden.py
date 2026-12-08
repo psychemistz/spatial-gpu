@@ -62,11 +62,16 @@ def compute():
 
 
 def malignant_states():
-    """deconvolution_malignant state fractions on tumour-rich synthetic data."""
+    """deconvolution_malignant state fractions on two-subclone synthetic data."""
     import tempfile
     from pathlib import Path
 
-    from _synthetic_visium import make_counts, make_truth, write_visium_dir
+    from _synthetic_visium import (
+        add_subclones,
+        make_counts,
+        make_truth,
+        write_visium_dir,
+    )
 
     import spatialgpu as sp
     import spatialgpu.deconvolution as spacet
@@ -76,7 +81,9 @@ def malignant_states():
     mal = np.where(np.arange(truth.shape[1]) < 60, 0.85, 0.05)
     truth.iloc[1:] = truth.iloc[1:].div(truth.iloc[1:].sum(), axis=1) * (1 - mal)
     truth.loc["Malignant"] = mal
-    d = write_visium_dir(make_counts(truth, seed=1), Path(tempfile.mkdtemp()) / "v")
+    # Two subclones: a uniform tumour has no states (D-M3; R fails there too)
+    counts, _ = add_subclones(make_counts(truth, seed=1), list(truth.columns[:60]))
+    d = write_visium_dir(counts, Path(tempfile.mkdtemp()) / "v")
     adata = spacet.quality_control(spacet.create_spacet_object_10x(str(d)))
     adata = spacet.deconvolution_malignant(
         spacet.deconvolution(adata, cancer_type="BRCA")

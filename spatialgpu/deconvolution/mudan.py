@@ -62,10 +62,81 @@ def _mudan_cluster_python(
     from scipy.cluster.hierarchy import fcluster
     from sklearn.metrics import silhouette_samples
 
+    dist, Z, ods, gsf = _mudan_tree(counts, n_pcs, gam_k, alpha)
+
+    cluster_numbers = list(range(2, 10))
+    sil_scores = []
+    for k in cluster_numbers:
+        labels = fcluster(Z, t=k, criterion="maxclust")
+        sil = silhouette_samples(dist, labels, metric="precomputed")
+        sil_scores.append(np.mean(sil))
+
+    sil_diff = [sil_scores[i] - sil_scores[i + 1] for i in range(len(sil_scores) - 1)]
+    max_n = cluster_numbers[np.argmax(sil_diff) + 1]
+
+    clustering = fcluster(Z, t=max_n, criterion="maxclust")
+    return pd.Series(clustering, dtype=int), ods, gsf
+
+
+def mudan_cluster_max_silhouette(
+    counts: sparse.spmatrix | np.ndarray,
+    n_pcs: int = 30,
+    gam_k: int = 5,
+    alpha: float = 0.05,
+) -> np.ndarray:
+    """MUDAN clustering with k in 2:9 chosen by the highest mean silhouette.
+
+    Matches R SpaCET's SpaCET.deconvolution.malignant (extensions.R): same
+    tree as :func:`mudan_cluster`, but ``which(v == max(v))`` instead of the
+    largest silhouette drop, and labels numbered like R's ``cutree`` (in order
+    of each cluster's first observation), 1-based.
+    """
+    from scipy.cluster.hierarchy import fcluster
+    from sklearn.metrics import silhouette_samples
+
+    dist, Z, _, _ = _mudan_tree(counts, n_pcs, gam_k, alpha)
+
+    best_k, best_sil = 2, -np.inf
+    for k in range(2, 10):
+        labels = fcluster(Z, t=k, criterion="maxclust")
+        sil = float(np.mean(silhouette_samples(dist, labels, metric="precomputed")))
+        if sil > best_sil:  # first maximum, as which(v == max(v))[1]
+            best_k, best_sil = k, sil
+
+    return _cutree_order(fcluster(Z, t=best_k, criterion="maxclust"))
+
+
+def _cutree_order(labels: np.ndarray) -> np.ndarray:
+    """Renumber clusters 1..k in order of first appearance (R's cutree)."""
+    _, first = np.unique(labels, return_index=True)
+    order = np.argsort(first)  # cluster ids sorted by first observation
+    remap = np.empty(len(first), dtype=int)
+    remap[order] = np.arange(1, len(first) + 1)
+    _, inverse = np.unique(labels, return_inverse=True)
+    return remap[inverse]
+
+
+def _mudan_tree(
+    counts: sparse.spmatrix | np.ndarray,
+    n_pcs: int,
+    gam_k: int,
+    alpha: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """normalizeVariance + log10 + PCs, then hclust ward.D on 1 - cor.
+
+    Returns (dist, linkage Z, ods, gsf).
+    """
     counts_sp = sparse.csc_matrix(counts, dtype=np.float64)
 
     # normalizeVariance (approximate)
     norm_mat, ods, gsf = _normalize_variance_python(counts_sp, gam_k, alpha)
+    if len(ods) == 0:
+        # R's getPcs(mat[ods, ]) fails here too
+        raise ValueError(
+            f"No overdispersed genes among the {counts_sp.shape[1]} spots "
+            f"(alpha={alpha}), so they cannot be clustered: the expression is "
+            "too homogeneous."
+        )
 
     # log10 transform
     log_mat = norm_mat.copy().astype(np.float64)
@@ -82,19 +153,7 @@ def _mudan_cluster_python(
     dist = np.maximum(dist, 0)
 
     Z = _ward_d_linkage(dist)
-
-    cluster_numbers = list(range(2, 10))
-    sil_scores = []
-    for k in cluster_numbers:
-        labels = fcluster(Z, t=k, criterion="maxclust")
-        sil = silhouette_samples(dist, labels, metric="precomputed")
-        sil_scores.append(np.mean(sil))
-
-    sil_diff = [sil_scores[i] - sil_scores[i + 1] for i in range(len(sil_scores) - 1)]
-    max_n = cluster_numbers[np.argmax(sil_diff) + 1]
-
-    clustering = fcluster(Z, t=max_n, criterion="maxclust")
-    return pd.Series(clustering, dtype=int), ods, gsf
+    return dist, Z, ods, gsf
 
 
 def _ward_d_linkage(dist: np.ndarray) -> np.ndarray:
