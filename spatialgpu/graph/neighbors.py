@@ -31,6 +31,7 @@ def spatial_neighbors(
     percentile: float | None = None,
     set_diag: bool = False,
     copy: bool = False,
+    symmetric: bool = False,
 ) -> ad.AnnData | None:
     """
     Build spatial neighbor graph with GPU acceleration.
@@ -68,6 +69,11 @@ def spatial_neighbors(
         the kNN and the radius graph).
     set_diag
         Whether to set diagonal elements to 1.
+    symmetric
+        kNN graph only. False (default): directed, each cell's
+        ``n_neighbors`` nearest cells, as squidpy. True: union of both
+        directions (symmetric adjacency; before 2026-12 this was the only
+        behaviour). The radius graph is symmetric either way.
     copy
         Return a copy instead of modifying in place.
 
@@ -109,7 +115,7 @@ def spatial_neighbors(
         )
     else:
         connectivities, distances = knn_graph(
-            coords, n_neighbors=n_neighbors, set_diag=set_diag
+            coords, n_neighbors=n_neighbors, set_diag=set_diag, symmetric=symmetric
         )
 
     if percentile is not None:
@@ -136,6 +142,7 @@ def spatial_neighbors(
             "radius": radius,
             "coord_type": coord_type,
             "transform": transform,
+            "symmetric": symmetric,
         },
     }
 
@@ -150,6 +157,7 @@ def knn_graph(
     metric: str = "euclidean",
     set_diag: bool = False,
     return_distance: bool = True,
+    symmetric: bool = False,
 ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
     """
     Build k-nearest neighbor graph with GPU acceleration.
@@ -167,6 +175,10 @@ def knn_graph(
     return_distance
         Deprecated and ignored; passing it warns.
         Also return distance matrix
+    symmetric
+        False (default): directed graph, row i holds its ``n_neighbors``
+        nearest cells (squidpy's kNN graph). True: union of both directions,
+        so a cell can have more than ``n_neighbors`` neighbours.
 
     Returns
     -------
@@ -185,15 +197,16 @@ def knn_graph(
     n_neighbors = min(n_neighbors, n_cells - 1)
 
     if backend.is_gpu_active:
-        return _knn_graph_gpu(coords, n_neighbors, set_diag)
+        return _knn_graph_gpu(coords, n_neighbors, set_diag, symmetric)
     else:
-        return _knn_graph_cpu(coords, n_neighbors, metric, set_diag)
+        return _knn_graph_cpu(coords, n_neighbors, metric, set_diag, symmetric)
 
 
 def _knn_graph_gpu(
     coords: NDArray,
     n_neighbors: int,
     set_diag: bool = False,
+    symmetric: bool = False,
 ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
     """GPU implementation using cuML with CuPy brute-force fallback."""
     from spatialgpu.core.array_utils import to_cpu, to_gpu
@@ -268,8 +281,8 @@ def _knn_graph_gpu(
     # Build sparse matrices (exclude self-neighbors)
     row_indices, col_indices, dist_values = _knn_edges(coords, indices_arr)
 
-    connectivities, distances = _symmetric_knn_matrices(
-        row_indices, col_indices, dist_values, n_cells, set_diag
+    connectivities, distances = _knn_matrices(
+        row_indices, col_indices, dist_values, n_cells, set_diag, symmetric
     )
 
     return connectivities, distances
@@ -295,14 +308,19 @@ def _knn_edges(
     return row_indices, col_indices, dist_values
 
 
-def _symmetric_knn_matrices(
+def _knn_matrices(
     row_indices: NDArray,
     col_indices: NDArray,
     dist_values: NDArray,
     n_cells: int,
     set_diag: bool,
+    symmetric: bool,
 ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
-    """Symmetric connectivity and distance matrices from directed kNN edges."""
+    """Connectivity and distance matrices from directed kNN edges.
+
+    Directed (row i -> its k neighbours, as squidpy) unless ``symmetric``,
+    which takes the union of both directions.
+    """
     connectivities = sparse.csr_matrix(
         (np.ones(len(row_indices)), (row_indices, col_indices)),
         shape=(n_cells, n_cells),
@@ -313,12 +331,12 @@ def _symmetric_knn_matrices(
         shape=(n_cells, n_cells),
     )
 
-    # Make symmetric
-    connectivities = (connectivities + connectivities.T).astype(bool).astype(float)
-    connectivities = sparse.csr_matrix(connectivities)
+    if symmetric:
+        connectivities = (connectivities + connectivities.T).astype(bool)
+        connectivities = sparse.csr_matrix(connectivities.astype(float))
 
-    # Union of both directions; an edge stored once keeps its full distance
-    distances = sparse.csr_matrix(distances.maximum(distances.T))
+        # Union of both directions; an edge stored once keeps its full distance
+        distances = sparse.csr_matrix(distances.maximum(distances.T))
 
     if set_diag:
         connectivities.setdiag(1)
@@ -330,6 +348,7 @@ def _knn_graph_cpu(
     n_neighbors: int,
     metric: str = "euclidean",
     set_diag: bool = False,
+    symmetric: bool = False,
 ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
     """CPU implementation using sklearn."""
     from sklearn.neighbors import NearestNeighbors
@@ -347,8 +366,8 @@ def _knn_graph_cpu(
     # Build sparse matrices (exclude self)
     row_indices, col_indices, dist_values = _knn_edges(coords, indices_arr)
 
-    connectivities, distances = _symmetric_knn_matrices(
-        row_indices, col_indices, dist_values, n_cells, set_diag
+    connectivities, distances = _knn_matrices(
+        row_indices, col_indices, dist_values, n_cells, set_diag, symmetric
     )
 
     return connectivities, distances

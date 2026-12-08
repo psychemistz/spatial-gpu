@@ -265,13 +265,17 @@ def test_knn_one_directional_edge_keeps_true_distance(backend):
     coords = np.array([[0.0, 0.0], [1.0, 0.0], [10.0, 0.0]])
     try:
         sp.set_backend(backend)
-        _, dist = knn_graph(coords, n_neighbors=1)
+        _, dist = knn_graph(coords, n_neighbors=1, symmetric=True)
+        _, directed = knn_graph(coords, n_neighbors=1)
     finally:
         sp.set_backend("auto")
     dist = dist.toarray()
     np.testing.assert_allclose(dist, dist.T)
     assert dist[1, 2] == pytest.approx(9.0)
     assert dist[0, 1] == pytest.approx(1.0)
+    # Directed default (N5): only 2 -> 1 exists
+    directed = directed.toarray()
+    assert directed[2, 1] == pytest.approx(9.0) and directed[1, 2] == 0
 
 
 @pytest.mark.parametrize("mode", ["F", "G"])
@@ -698,3 +702,61 @@ class TestSquidpyAlignment:
         counts = sp.graph.interaction_matrix(a, "cl", normalized=False, copy=True)
         np.testing.assert_array_equal(default, counts)
         assert default.sum() == a.obsp["spatial_connectivities"].nnz
+
+
+class TestKnnDirection:
+    """N5: the kNN graph is directed by default (k out-edges per cell, as
+    squidpy); symmetric=True gives the union of both directions."""
+
+    @staticmethod
+    def _adata(n=300, seed=1):
+        import anndata as ad
+        import pandas as pd
+
+        rng = np.random.default_rng(seed)
+        a = ad.AnnData(
+            X=np.zeros((n, 1)), obs=pd.DataFrame(index=[f"c{i}" for i in range(n)])
+        )
+        xy = rng.uniform(0, 100, (n, 2))
+        xy[:60] = rng.normal(25, 3, (60, 2))  # uneven density
+        a.obsm["spatial"] = xy
+        a.obs["cl"] = pd.Categorical(
+            np.where(np.arange(n) < 60, "B", rng.choice(list("ACD"), n))
+        )
+        return a
+
+    def test_default_is_directed_k_out_edges(self):
+        import spatialgpu as sp
+
+        a = self._adata()
+        sp.graph.spatial_neighbors(a, n_neighbors=6)
+        g = a.obsp["spatial_connectivities"].tocsr()
+        assert (g.getnnz(axis=1) == 6).all()
+        assert (g != g.T).nnz > 0
+
+    def test_symmetric_option_is_union(self):
+        import spatialgpu as sp
+
+        d, s = self._adata(), self._adata()
+        sp.graph.spatial_neighbors(d, n_neighbors=6)
+        sp.graph.spatial_neighbors(s, n_neighbors=6, symmetric=True)
+        gd = d.obsp["spatial_connectivities"]
+        gs = s.obsp["spatial_connectivities"]
+        assert (gs != gd.maximum(gd.T)).nnz == 0
+        dd, ds = d.obsp["spatial_distances"], s.obsp["spatial_distances"]
+        assert abs(ds - dd.maximum(dd.T)).max() == 0
+
+    def test_matches_squidpy_graph_and_interactions(self):
+        sq = pytest.importorskip("squidpy")
+        import spatialgpu as sp
+
+        ours, ref = self._adata(), self._adata()
+        sp.graph.spatial_neighbors(ours, n_neighbors=6)
+        sq.gr.spatial_neighbors(ref, coord_type="generic", n_neighs=6)
+        for key in ("spatial_connectivities", "spatial_distances"):
+            diff = abs(ours.obsp[key] - ref.obsp[key])
+            assert diff.max() < 1e-9, key
+        np.testing.assert_array_equal(
+            sp.graph.interaction_matrix(ours, "cl", copy=True),
+            sq.gr.interaction_matrix(ref, "cl", copy=True),
+        )

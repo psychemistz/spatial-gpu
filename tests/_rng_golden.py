@@ -36,7 +36,9 @@ def compute():
 
     sp.set_backend("cpu")
     a = graph_adata()
-    sp.graph.spatial_neighbors(a, n_neighbors=6)
+    # symmetric=True: the graph these values were recorded on (N5 made the
+    # directed graph the default)
+    sp.graph.spatial_neighbors(a, n_neighbors=6, symmetric=True)
     z, _ = sp.graph.nhood_enrichment(
         a, "cluster", n_perms=20, seed=0, copy=True, show_progress=False
     )
