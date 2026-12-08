@@ -593,3 +593,108 @@ def test_ripley_small_categories_give_nan_with_warning():
     for cat in ("Solo", "Empty"):
         assert np.isnan(stats[cat]["observed"]).all()
         assert len(stats[cat]["observed"]) == 5
+
+
+class TestRipleyNullWindow:
+    """D-M4: each category's null is drawn in the tissue window (as squidpy),
+    not in the category's own bounding box."""
+
+    @staticmethod
+    def _adata():
+        import anndata as ad
+        import pandas as pd
+
+        rng = np.random.default_rng(0)
+        n_bg, n_a = 300, 60
+        bg = rng.uniform(0, 100, (n_bg, 2))  # the tissue
+        a = rng.uniform(0, 15, (n_a, 2))  # category A: random inside one corner
+        adata = ad.AnnData(
+            X=np.zeros((n_bg + n_a, 1)),
+            obs=pd.DataFrame(index=[f"c{i}" for i in range(n_bg + n_a)]),
+        )
+        adata.obsm["spatial"] = np.vstack([bg, a])
+        adata.obs["cat"] = pd.Categorical(["bg"] * n_bg + ["A"] * n_a)
+        return adata
+
+    def test_corner_category_is_clustered(self):
+        import spatialgpu as sp
+
+        out = sp.graph.ripley(
+            self._adata(),
+            cluster_key="cat",
+            mode="L",
+            radii=np.linspace(0, 10, 11),
+            n_simulations=20,
+            seed=0,
+            copy=True,
+        )["stats"]["A"]
+        # Against the tissue window the corner cluster is far above the null
+        assert (out["observed"][3:] > out["simulated_hi"][3:]).all()
+
+
+class TestSquidpyAlignment:
+    """D-M6: unsupported squidpy options raise; percentile and
+    interaction_matrix follow squidpy's definitions."""
+
+    @staticmethod
+    def _adata(n=200, seed=0):
+        import anndata as ad
+        import pandas as pd
+
+        rng = np.random.default_rng(seed)
+        a = ad.AnnData(
+            X=np.zeros((n, 1)), obs=pd.DataFrame(index=[f"c{i}" for i in range(n)])
+        )
+        a.obsm["spatial"] = rng.uniform(0, 100, (n, 2))
+        a.obs["cl"] = pd.Categorical(rng.choice(list("ABC"), n))
+        return a
+
+    @pytest.mark.parametrize("kwargs", [{"coord_type": "grid"}, {"n_rings": 2}])
+    def test_unsupported_options_raise(self, kwargs):
+        import spatialgpu as sp
+
+        with pytest.raises(NotImplementedError):
+            sp.graph.spatial_neighbors(self._adata(), **kwargs)
+
+    @pytest.mark.parametrize("build", [{"n_neighbors": 8}, {"radius": 15.0}])
+    def test_percentile_prunes_long_edges(self, build):
+        """squidpy's PercentilePostprocessor: drop edges longer than the
+        given percentile of the graph's edge distances."""
+        import spatialgpu as sp
+
+        full, pruned = self._adata(), self._adata()
+        sp.graph.spatial_neighbors(full, **build)
+        sp.graph.spatial_neighbors(pruned, percentile=50, **build)
+        d = full.obsp["spatial_distances"].tocoo()
+        off = d.row != d.col
+        threshold = np.percentile(d.data[off], 50)
+        keep = off & (d.data <= threshold)
+        expected = set(zip(d.row[keep], d.col[keep]))
+        p = pruned.obsp["spatial_connectivities"].tocoo()
+        assert set(zip(p.row, p.col)) == expected
+        assert 0 < len(expected) < off.sum()
+        pd_ = pruned.obsp["spatial_distances"]
+        assert pd_.max() <= threshold
+
+    @pytest.mark.parametrize("normalized", [False, True])
+    def test_interaction_matrix_matches_squidpy(self, normalized):
+        sq = pytest.importorskip("squidpy")
+        import spatialgpu as sp
+
+        a = self._adata()
+        sp.graph.spatial_neighbors(a, n_neighbors=6)
+        expected = sq.gr.interaction_matrix(
+            a.copy(), "cl", normalized=normalized, copy=True
+        )
+        got = sp.graph.interaction_matrix(a, "cl", normalized=normalized, copy=True)
+        np.testing.assert_allclose(got, expected)
+
+    def test_interaction_matrix_default_is_counts(self):
+        import spatialgpu as sp
+
+        a = self._adata()
+        sp.graph.spatial_neighbors(a, n_neighbors=6)
+        default = sp.graph.interaction_matrix(a, "cl", copy=True)
+        counts = sp.graph.interaction_matrix(a, "cl", normalized=False, copy=True)
+        np.testing.assert_array_equal(default, counts)
+        assert default.sum() == a.obsp["spatial_connectivities"].nnz

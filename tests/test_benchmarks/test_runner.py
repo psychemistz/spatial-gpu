@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 
@@ -63,3 +64,48 @@ def test_compare_backends_restores_backend_on_error(fake_backend):
     with pytest.raises(RuntimeError, match="boom"):
         compare_backends(boom, n_runs=1, warmup=0, name="boom")
     assert fake_backend.is_gpu_active is False
+
+
+class TestBenchmarkSuiteInput:
+    """D-M12: benchmark_suite leaves the caller's data alone and seeds labels."""
+
+    @staticmethod
+    def _adata():
+        import anndata as ad
+        import pandas as pd
+
+        rng = np.random.default_rng(0)
+        a = ad.AnnData(
+            X=np.zeros((80, 1)), obs=pd.DataFrame(index=[f"c{i}" for i in range(80)])
+        )
+        a.obsm["spatial"] = rng.uniform(0, 100, (80, 2))
+        return a
+
+    @staticmethod
+    def _run(monkeypatch, adata):
+        import spatialgpu.benchmarks.runner as runner
+
+        seen = []
+
+        def fake_benchmark(func, data, *args, **kwargs):
+            seen.append(np.asarray(data.obs["cluster"]).copy())
+            return None
+
+        monkeypatch.setattr(runner, "benchmark", fake_benchmark)
+        runner.benchmark_suite(
+            adata, operations=["nhood_enrichment"], n_runs=1, compare=False
+        )
+        return seen[0]
+
+    def test_caller_adata_untouched(self, monkeypatch):
+        adata = self._adata()
+        self._run(monkeypatch, adata)
+        assert "cluster" not in adata.obs
+        assert len(adata.obsp) == 0 and len(adata.uns) == 0
+
+    def test_generated_labels_reproducible(self, monkeypatch):
+        first = self._run(monkeypatch, self._adata())
+        np.random.seed(999)  # the global stream must not matter
+        second = self._run(monkeypatch, self._adata())
+        np.testing.assert_array_equal(first, second)
+        assert len(set(first)) > 1

@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from spatialgpu.core._deprecation import warn_ignored
+
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
     from matplotlib.figure import Figure
@@ -218,6 +220,7 @@ def show_boundaries(
     boundary_color
         Color for boundaries.
     linewidth
+        Deprecated and ignored; passing it warns.
         Line width for boundaries.
     save
         Path to save figure.
@@ -232,6 +235,7 @@ def show_boundaries(
     >>> result = sp.segmentation.segment_cells(image)
     >>> sp.viz.show_boundaries(result, image=image)
     """
+    warn_ignored("show_boundaries", "linewidth", linewidth, 1.0)
     import matplotlib.pyplot as plt
     from matplotlib import colors as mcolors
 

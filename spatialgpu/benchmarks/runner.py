@@ -254,6 +254,7 @@ def benchmark_suite(
     operations: Sequence[str] | None = None,
     n_runs: int = 5,
     compare: bool = True,
+    seed: int = 0,
 ) -> dict[str, Any]:
     """
     Run comprehensive benchmark suite.
@@ -269,6 +270,10 @@ def benchmark_suite(
         Number of runs per benchmark.
     compare
         Compare CPU vs GPU.
+    seed
+        Seed for the random ``cluster`` labels made when ``adata.obs`` has
+        no ``cluster`` column. The suite works on a copy of ``adata``; the
+        caller's object is not modified.
 
     Returns
     -------
@@ -289,11 +294,15 @@ def benchmark_suite(
 
     results = {}
 
-    # Ensure cluster labels exist
+    # The graph steps below write into adata (obsp, uns): work on a copy
+    adata = adata.copy()
+
+    # Ensure cluster labels exist (seeded; the global NumPy stream is untouched)
     if "cluster" not in adata.obs.columns:
         import numpy as np
 
-        adata.obs["cluster"] = np.random.randint(0, 10, size=adata.n_obs).astype(str)
+        rng = np.random.RandomState(seed)
+        adata.obs["cluster"] = rng.randint(0, 10, size=adata.n_obs).astype(str)
         adata.obs["cluster"] = adata.obs["cluster"].astype("category")
 
     run = compare_backends if compare else benchmark

@@ -22,6 +22,7 @@ import pandas as pd
 from scipy import sparse, stats
 from scipy.spatial import KDTree
 
+from spatialgpu.core._deprecation import warn_ignored
 from spatialgpu.deconvolution._keys import (
     KEY_PATTERN,
     KEY_SECACT,
@@ -876,6 +877,7 @@ def secact_signaling_velocity_scst(
     cell_type_col : str
         Column in ``adata.obs`` with cell type labels.
     scale_factor : float
+        Deprecated and ignored; passing it warns.
         TPM normalisation scale factor. Default: 1e5.
     radius : float
         Neighbour radius in micrometers. Default: 20.
@@ -887,6 +889,7 @@ def secact_signaling_velocity_scst(
         - 'cell_types': DataFrame (x, y, cell_type) for all cells
         - 'sender', 'receiver', 'secreted_protein': str
     """
+    warn_ignored("secact_signaling_velocity_scst", "scale_factor", scale_factor, 1e5)
     secact_out = _ensure_secact(adata)
     if KEY_SECRETED_PROTEIN_ACTIVITY not in secact_out:
         raise ValueError("Run secact_inference() first.")
@@ -1047,12 +1050,14 @@ def secact_spatial_ccc(
     seed : int
         Random seed. Default: 123.
     n_jobs : int
+        Deprecated and ignored; passing it warns.
         Number of parallel jobs. Default: 1.
 
     Returns
     -------
     AnnData with CCC results in adata.uns['spacet']['SecAct_output']
     """
+    warn_ignored("secact_spatial_ccc", "n_jobs", n_jobs, 1)
     secact_out = _ensure_secact(adata)
     if KEY_SECRETED_PROTEIN_ACTIVITY not in secact_out:
         raise ValueError("Run secact_inference() first.")

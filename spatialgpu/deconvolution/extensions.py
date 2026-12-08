@@ -20,6 +20,7 @@ import pandas as pd
 from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
+from spatialgpu.core._deprecation import warn_ignored
 from spatialgpu.core.array_utils import filter_zero_genes, to_dense_float64
 from spatialgpu.deconvolution._keys import (
     COL_CELLTYPE,
@@ -225,7 +226,7 @@ def deconvolution_matched_scrnaseq(
 
     # --- Generate reference ---
     logger.info("1. Generate the cell type reference from the matched scRNAseq data.")
-    ref = generate_ref(sc_counts, sc_annotation, sc_lineage_tree, n_jobs=n_jobs)
+    ref = generate_ref(sc_counts, sc_annotation, sc_lineage_tree)
 
     # --- Cross-subject gene weighting (MuSiC-style) ---
     gene_weights = None
@@ -468,7 +469,7 @@ def deconvolution_malignant_custom_scrnaseq(
 
     # --- Generate reference ---
     logger.info("1. Generate the reference from the input scRNAseq data.")
-    ref_new = generate_ref(sc_counts, sc_annotation, sc_lineage_tree, n_jobs=n_jobs)
+    ref_new = generate_ref(sc_counts, sc_annotation, sc_lineage_tree)
 
     # --- Get ST counts ---
     logger.info("2. Deconvolve malignant cells.")
@@ -532,6 +533,7 @@ def generate_ref(
     sc_lineage_tree : dict
         Keys = major lineages, values = lists of sub-lineages.
     n_jobs : int
+        Deprecated and ignored; passing it warns.
         Number of parallel jobs (reserved for future use).
 
     Returns
@@ -541,6 +543,7 @@ def generate_ref(
         sigGenes : dict[str, list[str]]
         lineageTree : dict[str, list[str]]
     """
+    warn_ignored("generate_ref", "n_jobs", n_jobs, 1)
     # Ensure sc_counts is a DataFrame with gene names as index
     if not isinstance(sc_counts, pd.DataFrame):
         raise TypeError("sc_counts must be a pd.DataFrame with gene names as index.")
