@@ -45,9 +45,9 @@ def spatial_neighbors(
     radius
         Radius for radius-based neighbor graph. If set, `n_neighbors` is ignored.
     coord_type
-        Type of coordinates:
-        - "grid": Assumes grid-like structure (e.g., Visium spots)
-        - "generic": Generic coordinates (e.g., single-cell spatial)
+        Only "generic" is supported. squidpy's "grid" (hexagonal/square
+        lattice neighbours) is not implemented and raises
+        NotImplementedError.
     spatial_key
         Key in `adata.obsm` containing spatial coordinates.
     key_added
@@ -58,9 +58,12 @@ def spatial_neighbors(
         - "cosine": Cosine similarity
         - None: No transformation
     n_rings
-        Number of rings for grid-based neighbors (only for coord_type="grid").
+        Grid rings (squidpy, coord_type="grid" only). Not implemented: values
+        other than 1 raise NotImplementedError.
     percentile
-        If set, use this percentile of distances as radius for radius graph.
+        If set, drop edges longer than this percentile of the graph's edge
+        distances after building it (squidpy's definition; works with both
+        the kNN and the radius graph).
     set_diag
         Whether to set diagonal elements to 1.
     copy
@@ -84,6 +87,17 @@ def spatial_neighbors(
     if copy:
         adata = adata.copy()
 
+    if coord_type != "generic":
+        raise NotImplementedError(
+            f"coord_type={coord_type!r} is not implemented; only 'generic' "
+            "(kNN or radius graph) is supported."
+        )
+    if n_rings != 1:
+        raise NotImplementedError(
+            "n_rings applies to squidpy's grid neighbours, which are not "
+            "implemented (coord_type='generic' only)."
+        )
+
     coords = get_spatial_coords(adata, spatial_key=spatial_key)
 
     # Build graph based on method
@@ -91,16 +105,14 @@ def spatial_neighbors(
         connectivities, distances = radius_graph(
             coords, radius=radius, set_diag=set_diag
         )
-    elif percentile is not None:
-        # First compute distances to estimate radius
-        _, dists = knn_graph(coords, n_neighbors=n_neighbors, return_distance=True)
-        radius_est = np.percentile(dists.data, percentile)
-        connectivities, distances = radius_graph(
-            coords, radius=radius_est, set_diag=set_diag
-        )
     else:
         connectivities, distances = knn_graph(
             coords, n_neighbors=n_neighbors, set_diag=set_diag
+        )
+
+    if percentile is not None:
+        connectivities, distances = _prune_by_percentile(
+            connectivities, distances, percentile
         )
 
     # Apply transformation if requested
@@ -539,6 +551,28 @@ def _spectral_transform(adj: sparse.csr_matrix) -> sparse.csr_matrix:
     # D^{-1/2} A D^{-1/2}
     d_inv_sqrt = sparse.diags(1.0 / np.sqrt(degrees))
     return d_inv_sqrt @ adj @ d_inv_sqrt
+
+
+def _prune_by_percentile(
+    connectivities: sparse.csr_matrix,
+    distances: sparse.csr_matrix,
+    percentile: float,
+) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+    """Drop edges longer than ``percentile`` of the edge distances (squidpy's
+    PercentilePostprocessor). Diagonal entries are not edges."""
+    d = distances.tocoo()
+    edges = d.data[d.row != d.col]
+    if edges.size == 0:
+        return connectivities, distances
+    threshold = np.percentile(edges, percentile)
+    long_edges = sparse.csr_matrix(distances > threshold)
+    connectivities = sparse.csr_matrix(
+        connectivities - connectivities.multiply(long_edges)
+    )
+    distances = sparse.csr_matrix(distances - distances.multiply(long_edges))
+    connectivities.eliminate_zeros()
+    distances.eliminate_zeros()
+    return connectivities, distances
 
 
 def _cosine_transform(adj: sparse.csr_matrix) -> sparse.csr_matrix:

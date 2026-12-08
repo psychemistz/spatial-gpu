@@ -412,11 +412,14 @@ def interaction_matrix(
     adata: ad.AnnData,
     cluster_key: str,
     connectivity_key: str = "spatial_connectivities",
-    normalized: bool = True,
+    normalized: bool = False,
     copy: bool = False,
 ) -> NDArray | None:
     """
     Compute cell-cell interaction matrix.
+
+    As squidpy: entry (i, j) counts graph edges from a cell of cluster i to
+    a cell of cluster j (edge weights ignored).
 
     Parameters
     ----------
@@ -427,7 +430,8 @@ def interaction_matrix(
     connectivity_key
         Key in `adata.obsp` containing connectivity matrix.
     normalized
-        Normalize by expected frequencies.
+        If True, each row is divided by its sum (row fractions), as squidpy.
+        Default False (raw counts), as squidpy.
     copy
         Return results instead of storing in adata.
 
@@ -452,11 +456,8 @@ def interaction_matrix(
     interaction = _compute_interaction_count_cpu(adj, cluster_idx, n_clusters)
 
     if normalized:
-        # Normalize by expected frequencies
-        cluster_counts = np.bincount(cluster_idx, minlength=n_clusters)
-        expected = np.outer(cluster_counts, cluster_counts) / len(cluster_idx)
-        expected = np.maximum(expected, 1)
-        interaction = interaction / expected
+        # Row fractions, as squidpy (a cluster with no edges gives NaN)
+        interaction = interaction / interaction.sum(axis=1, keepdims=True)
 
     if copy:
         return interaction
