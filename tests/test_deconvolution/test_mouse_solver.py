@@ -233,13 +233,13 @@ class TestSparseUtils:
         np.testing.assert_array_equal(result, [4, 6])
 
 
-class TestBatchedNNLS:
-    """``_solve_nnls_batched`` (the GPU path's algorithm, run here on NumPy) is ``_solve_nnls``."""
+class TestFlashRegSolver:
+    """solver="auto" runs flashregpy.deconv; Level 1 there is the scipy two-pass NNLS of ``_solve_nnls``."""
 
     @pytest.mark.parametrize("seed", [0, 1, 2])
-    def test_matches_scipy_two_pass(self, seed):
+    def test_auto_level1_matches_scipy_two_pass(self, seed):
         import spatialgpu as sp
-        from spatialgpu.deconvolution.core import _solve_nnls, _solve_nnls_batched
+        from spatialgpu.deconvolution.core import _solve_constrained_batch, _solve_nnls
 
         rng = np.random.default_rng(seed)
         n_genes, n_cell, n_spots = 300, 12, 200
@@ -252,8 +252,8 @@ class TestBatchedNNLS:
         pp_max = rng.uniform(0.3, 1.0, n_spots)                           # the rescale to ppmax binds
 
         sp.set_backend("cpu")
-        ref = _solve_nnls(A, B, n_cell, theta_sum, pp_max)
-        got = _solve_nnls_batched(A, B, n_cell, theta_sum, pp_max, xp=np, chunk_size=64)
+        ref = _solve_nnls(A, B, n_cell, theta_sum, pp_max)                # scipy nnls per spot
+        got = _solve_constrained_batch(A, B, n_cell, theta_sum, np.zeros(n_spots), pp_max, solver="auto")
         sp.set_backend("auto")
         np.testing.assert_allclose(got, ref, atol=1e-8)
         assert (got >= 0).all()

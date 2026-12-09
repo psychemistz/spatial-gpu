@@ -46,6 +46,8 @@ dependencies = [
     "statsmodels>=0.13",
     "matplotlib>=3.5",
     "joblib>=1.0",
+    # deconvolution solvers (solver="auto"): flashregpy.deconv, FlashReg's engine
+    "flashregpy @ git+https://github.com/data2intelligence/FlashRegPy.git@a804844",
 ]
 
 [project.optional-dependencies]

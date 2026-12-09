@@ -1181,8 +1181,9 @@ def _solve_constrained_batch(
     Parameters
     ----------
     solver : str
-        "auto" (default): NNLS for ppmin=0; for ppmin>0 the QP is solved
-        exactly (batched interior point, identical on CPU and GPU).
+        "auto" (default): both levels solved exactly for all spots at once by
+        FlashReg's engine (``flashregpy.deconv.two_pass_deconv``): NNLS for
+        ppmin=0, the bounded QP for ppmin>0; NumPy on CPU, CuPy on GPU.
         "r_compat": R's constrOptim for all levels (reproduces R, slower; its
         Nelder-Mead search can stop short of the optimum). Always CPU.
         "fast": Always use NNLS/trust-constr (fastest, lower R concordance).
@@ -1200,142 +1201,37 @@ def _solve_constrained_batch(
             )
         return _solve_nnls(A, B, n_cell, theta_sum, pp_max_arr, n_jobs)
     else:  # auto
-        if has_lower_bound:
-            return _solve_qp_exact(A, B, n_cell, theta_sum, pp_min_arr, pp_max_arr)
-        return _solve_nnls(A, B, n_cell, theta_sum, pp_max_arr, n_jobs)
+        return _solve_flashreg(A, B, theta_sum, pp_min_arr, pp_max_arr)
 
 
-def _solve_qp_exact(
+def _solve_flashreg(
     A: np.ndarray,
     B: np.ndarray,
-    n_cell: int,
     theta_sum: np.ndarray,
     pp_min_arr: np.ndarray,
     pp_max_arr: np.ndarray,
-    chunk_size: int = 4096,
 ) -> np.ndarray:
-    """Two-pass constrained least squares (as in R) with exact QP solves.
+    """Two-pass constrained least squares (as in R) for all spots, on FlashReg's engine.
 
-    Pass 1 minimises ||A x - b||^2, pass 2 the same weighted by
-    1/(A x1 + 1), each subject to x >= 0 and ppmin <= sum(x) <= ppmax.
-    All spots are solved together by ``_qp_box_sum_ipm`` on the GPU when
-    active, else with NumPy (same algorithm).
+    ``flashregpy.deconv.two_pass_deconv``: pass 1 minimises ||A x - b||^2, pass 2
+    the same weighted by 1/(A x1 + 1); x >= 0 rescaled to ppmax when no
+    ppmin > 0 (Level 1), else ppmin <= sum(x) <= ppmax (Level 2). Exact solves,
+    batched; CuPy when the GPU backend is active, else NumPy.
     """
+    from flashregpy.deconv import two_pass_deconv
+
     from spatialgpu.core.backend import get_backend
 
-    if get_backend().is_gpu_active:
-        import cupy as xp
-    else:
-        xp = np
-
-    n_spots = B.shape[1]
-    X = np.empty((n_cell, n_spots))
-    degenerate = theta_sum <= DEGENERATE_THETA_SUM
-    X[:, degenerate] = np.maximum(theta_sum[degenerate], 0) / n_cell
-    todo = np.flatnonzero(~degenerate)
-
-    A_x = xp.asarray(A, dtype=xp.float64)
-    AtA = A_x.T @ A_x
-    for start in range(0, len(todo), chunk_size):
-        idx = todo[start : start + chunk_size]
-        B_x = xp.asarray(B[:, idx], dtype=xp.float64)
-        lo = xp.asarray(pp_min_arr[idx], dtype=xp.float64)
-        hi = xp.asarray(pp_max_arr[idx], dtype=xp.float64)
-        n = len(idx)
-
-        Q = xp.broadcast_to(AtA, (n, n_cell, n_cell))
-        x1 = _qp_box_sum_ipm(Q, -(A_x.T @ B_x).T, lo, hi, xp)
-
-        w = 1.0 / (A_x @ x1.T + 1.0)  # (genes, n)
-        Aw = A_x.T[None, :, :] * w.T[:, None, :]  # (n, k, genes)
-        Qw = Aw @ A_x
-        cw = -xp.einsum("nkg,gn->nk", Aw, B_x)
-        x2 = _qp_box_sum_ipm(Qw, cw, lo, hi, xp)
-
-        X[:, idx] = (xp.asnumpy(x2) if xp is not np else x2).T
-    return X
+    backend = "cupy" if get_backend().is_gpu_active else "numpy"
+    return two_pass_deconv(
+        A, B, theta_sum, pp_min_arr, pp_max_arr, backend=backend,
+        degenerate=DEGENERATE_THETA_SUM,
+    )
 
 
 def _degenerate_props(theta_sum: float, n_cell: int) -> np.ndarray:
     """Even split of a (near-)zero theta_sum, used instead of solving."""
     return np.full(n_cell, max(theta_sum, 0) / n_cell)
-
-
-def _qp_box_sum_ipm(Q, c, lo, hi, xp=np, n_iter=80, tol=1e-12):
-    """Solve min 0.5 x'Qx + c'x  s.t.  x >= 0, lo <= sum(x) <= hi, batched.
-
-    Mehrotra predictor-corrector interior-point method on all problems at
-    once (Q: (n, k, k), c: (n, k), lo/hi: (n,)) with a fixed iteration count
-    and no host synchronisation, so the same code runs on NumPy and CuPy.
-    The constraints are G x <= h with G = [-I; 1'; -1'], h = [0; hi; -lo].
-    """
-    n, k = c.shape
-    # Per-problem scaling: the solution is unchanged, conditioning improves
-    scale = xp.trace(Q, axis1=1, axis2=2) / k
-    scale = xp.where(scale > 0, scale, 1.0)
-    Q = Q / scale[:, None, None]
-    c = c / scale[:, None]
-    h = xp.concatenate([xp.zeros((n, k)), hi[:, None], -lo[:, None]], axis=1)
-
-    def G(v):  # (n, k) -> (n, k+2)
-        sv = v.sum(axis=1, keepdims=True)
-        return xp.concatenate([-v, sv, -sv], axis=1)
-
-    def Gt(u):  # (n, k+2) -> (n, k)
-        return -u[:, :k] + (u[:, k] - u[:, k + 1])[:, None]
-
-    eye = xp.eye(k)
-    ones = xp.ones((k, k))
-
-    x = ((lo + hi) / (2 * k))[:, None] * xp.ones((n, k))
-    s = h - G(x)
-    s = xp.maximum(s, 1e-8)
-    z = xp.ones_like(s)
-    m = k + 2
-
-    def step_len(v, dv):
-        ratio = xp.where(dv < 0, -v / xp.where(dv < 0, dv, -1.0), xp.inf)
-        return xp.minimum(1.0, ratio.min(axis=1))
-
-    for _ in range(n_iter):
-        rd = xp.einsum("nij,nj->ni", Q, x) + c + Gt(z)
-        rp = G(x) + s - h
-        mu = (s * z).sum(axis=1) / m
-        done = (mu < tol) & (xp.abs(rp).max(axis=1) < 1e-10)
-
-        w = z / s
-        M = Q + w[:, :k, None] * eye + (w[:, k] + w[:, k + 1])[:, None, None] * ones
-
-        def newton(rc, rd=rd, rp=rp, w=w, M=M, s=s, z=z):
-            rhs = -rd - Gt(w * rp - rc / s)
-            dx = xp.linalg.solve(M, rhs[:, :, None])[:, :, 0]
-            dz = w * (G(dx) + rp) - rc / s
-            ds = (-rc - s * dz) / z
-            return dx, ds, dz
-
-        dx, ds, dz = newton(s * z)
-        a = xp.minimum(step_len(s, ds), step_len(z, dz))
-        mu_aff = ((s + a[:, None] * ds) * (z + a[:, None] * dz)).sum(axis=1) / m
-        sigma = (mu_aff / xp.where(mu > 0, mu, 1.0)) ** 3
-        dx, ds, dz = newton(s * z + ds * dz - (sigma * mu)[:, None])
-        a = 0.99 * xp.minimum(step_len(s, ds), step_len(z, dz))
-        a = xp.where(done, 0.0, a)[:, None]
-        x = x + a * dx
-        s = s + a * ds
-        z = z + a * dz
-
-    # Same criterion as `done` above; one host sync after the loop
-    mu = (s * z).sum(axis=1) / m
-    done = (mu < tol) & (xp.abs(G(x) + s - h).max(axis=1) < 1e-10)
-    n_open = int((~done).sum())
-    if n_open:
-        warnings.warn(
-            f"_qp_box_sum_ipm: {n_open} of {n} problems did not converge in "
-            f"{n_iter} iterations",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-    return xp.maximum(x, 0.0)
 
 
 def _map_spots(
@@ -1379,7 +1275,7 @@ def _solve_nnls(
 
     backend = get_backend()
     if backend.is_gpu_active:
-        return _solve_nnls_gpu(A, B, n_cell, theta_sum, pp_max_arr)
+        return _solve_flashreg(A, B, theta_sum, np.zeros(B.shape[1]), pp_max_arr)
 
     from scipy.optimize import nnls
 
@@ -1413,126 +1309,6 @@ def _solve_nnls(
     results = _map_spots(solve_single, n_spots, n_jobs, prefer="threads")
 
     return np.column_stack(results)
-
-
-def _solve_nnls_gpu(
-    A: np.ndarray,
-    B: np.ndarray,
-    n_cell: int,
-    theta_sum: np.ndarray,
-    pp_max_arr: np.ndarray,
-) -> np.ndarray:
-    """GPU NNLS for Level 1 (ppmin=0): ``_solve_nnls_batched`` on CuPy."""
-    import cupy as cp
-
-    return _solve_nnls_batched(A, B, n_cell, theta_sum, pp_max_arr, xp=cp)
-
-
-def _solve_nnls_batched(
-    A: np.ndarray,
-    B: np.ndarray,
-    n_cell: int,
-    theta_sum: np.ndarray,
-    pp_max_arr: np.ndarray,
-    xp=np,
-    chunk_size: int = 4096,
-) -> np.ndarray:
-    """The two passes of ``_solve_nnls`` for all spots at once (NumPy or CuPy).
-
-    Pass 1 needs one Gram matrix A'A for every spot; pass 2's weights 1/(A x1 + 1)
-    give per-spot Grams, formed for a chunk of spots by one matrix product.
-    Each pass is solved by ``_nnls_batched``, which returns the exact NNLS
-    solution (the one scipy's ``nnls`` finds), so this matches the CPU path.
-    """
-    n_spots = B.shape[1]
-    X = np.empty((n_cell, n_spots))
-    degenerate = theta_sum <= DEGENERATE_THETA_SUM
-    X[:, degenerate] = np.maximum(theta_sum[degenerate], 0) / n_cell
-    todo = np.flatnonzero(~degenerate)
-
-    A_x = xp.asarray(A, dtype=xp.float64)
-    AtA = A_x.T @ A_x
-    AA = (A_x[:, :, None] * A_x[:, None, :]).reshape(A_x.shape[0], n_cell * n_cell)
-
-    def cap(x, ppmax):  # rescale to ppmax where the sum exceeds it, as _solve_nnls
-        s = x.sum(axis=1)
-        over = (s > ppmax) & (s > 0)
-        return xp.where(over[:, None], x * (ppmax / xp.where(over, s, 1.0))[:, None], x)
-
-    for start in range(0, len(todo), chunk_size):
-        idx = todo[start : start + chunk_size]
-        B_x = xp.asarray(B[:, idx], dtype=xp.float64)
-        ppmax = xp.asarray(pp_max_arr[idx], dtype=xp.float64)
-
-        x1 = cap(_nnls_batched(AtA, (A_x.T @ B_x).T, xp), ppmax)
-        w = 1.0 / (A_x @ x1.T + 1.0)  # (genes, n)
-        Qw = (AA.T @ w).T.reshape(-1, n_cell, n_cell)
-        x2 = cap(_nnls_batched(Qw, (A_x.T @ (w * B_x)).T, xp, x0=x1), ppmax)
-
-        X[:, idx] = (xp.asnumpy(x2) if xp is not np else x2).T
-    return X
-
-
-def _nnls_batched(Q, c, xp=np, x0=None, max_iter=20000, check_every=25, tol=1e-10):
-    """Solve min x'Qx - 2c'x  s.t.  x >= 0 for every row of c, batched.
-
-    Q: (k, k) shared or (n, k, k) per problem; c: (n, k). Accelerated projected
-    gradient (FISTA with adaptive restart) on all problems at once; every
-    ``check_every`` iterations each open problem's current support is solved
-    exactly, and the problem is closed when that solution satisfies the KKT
-    conditions (>= 0 on the support, gradient >= 0 off it) -- the optimality
-    test of Lawson-Hanson, so a closed problem has the exact NNLS solution.
-    """
-    n, k = c.shape
-    shared = Q.ndim == 2
-    L = 2.0 * (xp.full(n, float(xp.linalg.eigvalsh(Q)[-1])) if shared else xp.linalg.eigvalsh(Q)[:, -1])
-    L = xp.where(L > 0, L, 1.0)
-
-    def grad(x, q=Q, cc=c):
-        return 2.0 * ((x @ q) if q.ndim == 2 else (q * x[:, None, :]).sum(axis=2)) - 2.0 * cc
-
-    eye = xp.eye(k)
-    x = xp.zeros((n, k)) if x0 is None else xp.maximum(x0, 0.0)
-    y = x.copy()
-    t = xp.ones(n)
-    done = xp.zeros(n, dtype=bool)
-    scale = xp.abs(c).max(axis=1) + 1.0
-    for it in range(1, max_iter + 1):
-        xn = xp.maximum(y - grad(y) / L[:, None], 0.0)
-        tn = (1 + xp.sqrt(1 + 4 * t * t)) / 2
-        restart = ((y - xn) * (xn - x)).sum(axis=1) > 0
-        y = xn + xp.where(restart, 0.0, (t - 1) / tn)[:, None] * (xn - x)
-        t = xp.where(restart, 1.0, tn)
-        x = xp.where(done[:, None], x, xn)
-        if it % check_every:
-            continue
-        op = xp.flatnonzero(~done)
-        if op.size == 0:
-            break
-        S = x[op] > 0
-        Qo = Q if shared else Q[op]
-        Qb = xp.broadcast_to(Qo, (op.size, k, k))
-        M = xp.where(S[:, :, None] & S[:, None, :], Qb, 0.0) + xp.where(S[:, :, None], 0.0, eye)
-        xs = xp.linalg.solve(M, xp.where(S, c[op], 0.0)[:, :, None])[:, :, 0]
-        xs = xp.where(S, xs, 0.0)
-        g = grad(xs, Qo, c[op])
-        ok = (xs >= 0).all(axis=1) & ((g >= -1e-9 * scale[op, None]) | S).all(axis=1)
-        f = op[ok]
-        x[f] = xs[ok]
-        y[f] = xs[ok]
-        done[f] = True
-    else:
-        # Not closed by the exact support solve: accept the iterate if it is stationary
-        op = xp.flatnonzero(~done)
-        r = xp.abs(x[op] - xp.maximum(x[op] - grad(x[op], Q if shared else Q[op], c[op]) / L[op, None], 0.0)).max(axis=1)
-        n_open = int((r * L[op] > tol * scale[op]).sum())
-        if n_open:
-            warnings.warn(
-                f"_nnls_batched: {n_open} of {n} problems did not converge in {max_iter} iterations",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-    return x
 
 
 def _solve_constr_optim(

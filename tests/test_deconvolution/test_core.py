@@ -307,7 +307,9 @@ class TestExactQP:
     @pytest.mark.parametrize("band", [2e-5, 0.5])
     @pytest.mark.parametrize("k", [2, 4, 6])
     def test_matches_enumeration(self, k, band):
-        from spatialgpu.deconvolution.core import _qp_box_sum_ipm
+        from flashregpy.deconv import (
+            qp_box_sum as _qp_box_sum_ipm,  # moved to FlashReg's engine
+        )
 
         Q, c, lo, hi = self._problems(25, k, band, seed=k)
         x = _qp_box_sum_ipm(Q, c, lo, hi, xp=np)
@@ -316,7 +318,9 @@ class TestExactQP:
             np.testing.assert_allclose(x[i], ref, atol=1e-7, err_msg=f"spot {i}")
 
     def test_feasible(self):
-        from spatialgpu.deconvolution.core import _qp_box_sum_ipm
+        from flashregpy.deconv import (
+            qp_box_sum as _qp_box_sum_ipm,  # moved to FlashReg's engine
+        )
 
         Q, c, lo, hi = self._problems(50, 5, 2e-5, seed=9)
         x = _qp_box_sum_ipm(Q, c, lo, hi, xp=np)
@@ -327,7 +331,9 @@ class TestExactQP:
         """L3: unconverged problems are reported, not returned silently."""
         import warnings
 
-        from spatialgpu.deconvolution.core import _qp_box_sum_ipm
+        from flashregpy.deconv import (
+            qp_box_sum as _qp_box_sum_ipm,  # moved to FlashReg's engine
+        )
 
         Q, c, lo, hi = self._problems(20, 4, 0.5, seed=3)
         with pytest.warns(RuntimeWarning, match="did not converge"):
