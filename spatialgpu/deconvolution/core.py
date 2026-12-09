@@ -1422,44 +1422,117 @@ def _solve_nnls_gpu(
     theta_sum: np.ndarray,
     pp_max_arr: np.ndarray,
 ) -> np.ndarray:
-    """GPU-accelerated NNLS solver for Level 1 (ppmin=0)."""
+    """GPU NNLS for Level 1 (ppmin=0): ``_solve_nnls_batched`` on CuPy."""
     import cupy as cp
 
-    from spatialgpu.core.gpu_ops import gpu_nnls
+    return _solve_nnls_batched(A, B, n_cell, theta_sum, pp_max_arr, xp=cp)
 
+
+def _solve_nnls_batched(
+    A: np.ndarray,
+    B: np.ndarray,
+    n_cell: int,
+    theta_sum: np.ndarray,
+    pp_max_arr: np.ndarray,
+    xp=np,
+    chunk_size: int = 4096,
+) -> np.ndarray:
+    """The two passes of ``_solve_nnls`` for all spots at once (NumPy or CuPy).
+
+    Pass 1 needs one Gram matrix A'A for every spot; pass 2's weights 1/(A x1 + 1)
+    give per-spot Grams, formed for a chunk of spots by one matrix product.
+    Each pass is solved by ``_nnls_batched``, which returns the exact NNLS
+    solution (the one scipy's ``nnls`` finds), so this matches the CPU path.
+    """
     n_spots = B.shape[1]
-    A_gpu = cp.asarray(A, dtype=np.float64)
-    B_gpu = cp.asarray(B, dtype=np.float64)
+    X = np.empty((n_cell, n_spots))
+    degenerate = theta_sum <= DEGENERATE_THETA_SUM
+    X[:, degenerate] = np.maximum(theta_sum[degenerate], 0) / n_cell
+    todo = np.flatnonzero(~degenerate)
 
-    results = []
-    for i in range(n_spots):
-        ts = theta_sum[i]
-        if ts <= DEGENERATE_THETA_SUM:
-            results.append(_degenerate_props(ts, n_cell))
+    A_x = xp.asarray(A, dtype=xp.float64)
+    AtA = A_x.T @ A_x
+    AA = (A_x[:, :, None] * A_x[:, None, :]).reshape(A_x.shape[0], n_cell * n_cell)
+
+    def cap(x, ppmax):  # rescale to ppmax where the sum exceeds it, as _solve_nnls
+        s = x.sum(axis=1)
+        over = (s > ppmax) & (s > 0)
+        return xp.where(over[:, None], x * (ppmax / xp.where(over, s, 1.0))[:, None], x)
+
+    for start in range(0, len(todo), chunk_size):
+        idx = todo[start : start + chunk_size]
+        B_x = xp.asarray(B[:, idx], dtype=xp.float64)
+        ppmax = xp.asarray(pp_max_arr[idx], dtype=xp.float64)
+
+        x1 = cap(_nnls_batched(AtA, (A_x.T @ B_x).T, xp), ppmax)
+        w = 1.0 / (A_x @ x1.T + 1.0)  # (genes, n)
+        Qw = (AA.T @ w).T.reshape(-1, n_cell, n_cell)
+        x2 = cap(_nnls_batched(Qw, (A_x.T @ (w * B_x)).T, xp, x0=x1), ppmax)
+
+        X[:, idx] = (xp.asnumpy(x2) if xp is not np else x2).T
+    return X
+
+
+def _nnls_batched(Q, c, xp=np, x0=None, max_iter=20000, check_every=25, tol=1e-10):
+    """Solve min x'Qx - 2c'x  s.t.  x >= 0 for every row of c, batched.
+
+    Q: (k, k) shared or (n, k, k) per problem; c: (n, k). Accelerated projected
+    gradient (FISTA with adaptive restart) on all problems at once; every
+    ``check_every`` iterations each open problem's current support is solved
+    exactly, and the problem is closed when that solution satisfies the KKT
+    conditions (>= 0 on the support, gradient >= 0 off it) -- the optimality
+    test of Lawson-Hanson, so a closed problem has the exact NNLS solution.
+    """
+    n, k = c.shape
+    shared = Q.ndim == 2
+    L = 2.0 * (xp.full(n, float(xp.linalg.eigvalsh(Q)[-1])) if shared else xp.linalg.eigvalsh(Q)[:, -1])
+    L = xp.where(L > 0, L, 1.0)
+
+    def grad(x, q=Q, cc=c):
+        return 2.0 * ((x @ q) if q.ndim == 2 else (q * x[:, None, :]).sum(axis=2)) - 2.0 * cc
+
+    eye = xp.eye(k)
+    x = xp.zeros((n, k)) if x0 is None else xp.maximum(x0, 0.0)
+    y = x.copy()
+    t = xp.ones(n)
+    done = xp.zeros(n, dtype=bool)
+    scale = xp.abs(c).max(axis=1) + 1.0
+    for it in range(1, max_iter + 1):
+        xn = xp.maximum(y - grad(y) / L[:, None], 0.0)
+        tn = (1 + xp.sqrt(1 + 4 * t * t)) / 2
+        restart = ((y - xn) * (xn - x)).sum(axis=1) > 0
+        y = xn + xp.where(restart, 0.0, (t - 1) / tn)[:, None] * (xn - x)
+        t = xp.where(restart, 1.0, tn)
+        x = xp.where(done[:, None], x, xn)
+        if it % check_every:
             continue
-
-        b_gpu = B_gpu[:, i]
-        ppmax = float(pp_max_arr[i])
-
-        # Pass 1
-        prop_gpu = gpu_nnls(A_gpu, b_gpu)
-        s = float(cp.sum(prop_gpu))
-        if s > ppmax and s > 0:
-            prop_gpu = prop_gpu * (ppmax / s)
-
-        # Pass 2: weighted
-        bhat_gpu = A_gpu @ prop_gpu
-        w_gpu = 1.0 / cp.sqrt(bhat_gpu + 1.0)
-        Aw_gpu = A_gpu * w_gpu[:, cp.newaxis]
-        bw_gpu = b_gpu * w_gpu
-        prop2_gpu = gpu_nnls(Aw_gpu, bw_gpu)
-        s2 = float(cp.sum(prop2_gpu))
-        if s2 > ppmax and s2 > 0:
-            prop2_gpu = prop2_gpu * (ppmax / s2)
-
-        results.append(cp.asnumpy(prop2_gpu))
-
-    return np.column_stack(results)
+        op = xp.flatnonzero(~done)
+        if op.size == 0:
+            break
+        S = x[op] > 0
+        Qo = Q if shared else Q[op]
+        Qb = xp.broadcast_to(Qo, (op.size, k, k))
+        M = xp.where(S[:, :, None] & S[:, None, :], Qb, 0.0) + xp.where(S[:, :, None], 0.0, eye)
+        xs = xp.linalg.solve(M, xp.where(S, c[op], 0.0)[:, :, None])[:, :, 0]
+        xs = xp.where(S, xs, 0.0)
+        g = grad(xs, Qo, c[op])
+        ok = (xs >= 0).all(axis=1) & ((g >= -1e-9 * scale[op, None]) | S).all(axis=1)
+        f = op[ok]
+        x[f] = xs[ok]
+        y[f] = xs[ok]
+        done[f] = True
+    else:
+        # Not closed by the exact support solve: accept the iterate if it is stationary
+        op = xp.flatnonzero(~done)
+        r = xp.abs(x[op] - xp.maximum(x[op] - grad(x[op], Q if shared else Q[op], c[op]) / L[op, None], 0.0)).max(axis=1)
+        n_open = int((r * L[op] > tol * scale[op]).sum())
+        if n_open:
+            warnings.warn(
+                f"_nnls_batched: {n_open} of {n} problems did not converge in {max_iter} iterations",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+    return x
 
 
 def _solve_constr_optim(

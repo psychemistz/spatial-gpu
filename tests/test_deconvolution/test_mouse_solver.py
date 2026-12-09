@@ -231,3 +231,29 @@ class TestSparseUtils:
         X = np.array([[1, 2], [3, 4]])
         result = sparse_sum(X, axis=0)
         np.testing.assert_array_equal(result, [4, 6])
+
+
+class TestBatchedNNLS:
+    """``_solve_nnls_batched`` (the GPU path's algorithm, run here on NumPy) is ``_solve_nnls``."""
+
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_matches_scipy_two_pass(self, seed):
+        import spatialgpu as sp
+        from spatialgpu.deconvolution.core import _solve_nnls, _solve_nnls_batched
+
+        rng = np.random.default_rng(seed)
+        n_genes, n_cell, n_spots = 300, 12, 200
+        A = np.abs(rng.normal(size=(n_genes, n_cell))) + 0.01
+        A[:, 1] = A[:, 0] * 0.9 + 0.05 * np.abs(rng.normal(size=n_genes))   # near-collinear pair
+        X = np.abs(rng.normal(size=(n_cell, n_spots))) * (rng.random((n_cell, n_spots)) > 0.4)   # sparse truth
+        B = A @ X + rng.normal(scale=0.5, size=(n_genes, n_spots))
+        theta_sum = rng.uniform(0, 1, n_spots)
+        theta_sum[:5] = 0.005                                             # degenerate spots
+        pp_max = rng.uniform(0.3, 1.0, n_spots)                           # the rescale to ppmax binds
+
+        sp.set_backend("cpu")
+        ref = _solve_nnls(A, B, n_cell, theta_sum, pp_max)
+        got = _solve_nnls_batched(A, B, n_cell, theta_sum, pp_max, xp=np, chunk_size=64)
+        sp.set_backend("auto")
+        np.testing.assert_allclose(got, ref, atol=1e-8)
+        assert (got >= 0).all()
