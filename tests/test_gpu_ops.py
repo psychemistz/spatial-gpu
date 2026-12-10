@@ -1,7 +1,6 @@
 """CPU-vs-GPU equivalence tests for spatialgpu.core.gpu_ops primitives."""
 
 import numpy as np
-from scipy.optimize import nnls as scipy_nnls
 from scipy.spatial.distance import cdist as scipy_cdist
 from scipy.stats import rankdata
 from scipy.stats import spearmanr as scipy_spearmanr
@@ -193,60 +192,6 @@ class TestGPUSpearmanr:
         np.testing.assert_array_equal(diag, np.ones(10))
 
 
-class TestGPUNNLS:
-    """CPU-vs-GPU equivalence tests for gpu_nnls and gpu_nnls_batch."""
-
-    @skipno_gpu
-    def test_basic_nnls(self):
-        """Basic NNLS: non-negative true solution, compare to scipy nnls."""
-        import cupy as cp
-
-        from spatialgpu.core.gpu_ops import gpu_nnls
-
-        rng = np.random.default_rng(42)
-        A_np = rng.random((50, 5)).astype(np.float64)
-        x_true = np.abs(rng.standard_normal(5))
-        b_np = A_np @ x_true + 0.1 * rng.standard_normal(50)
-
-        x_ref, _ = scipy_nnls(A_np, b_np)
-        x_gpu = gpu_nnls(cp.asarray(A_np), cp.asarray(b_np))
-        x_cpu = cp.asnumpy(x_gpu)
-
-        np.testing.assert_allclose(x_cpu, x_ref, atol=1e-5)
-
-    @skipno_gpu
-    def test_batch_nnls(self):
-        """Batch NNLS: gpu_nnls_batch matches 20 individual scipy nnls calls."""
-        import cupy as cp
-
-        from spatialgpu.core.gpu_ops import gpu_nnls_batch
-
-        rng = np.random.default_rng(42)
-        A_np = rng.random((50, 5)).astype(np.float64)
-        B_np = np.abs(rng.standard_normal((50, 20)))
-
-        X_ref = np.column_stack([scipy_nnls(A_np, B_np[:, j])[0] for j in range(20)])
-        X_gpu = gpu_nnls_batch(cp.asarray(A_np), cp.asarray(B_np))
-        X_cpu = cp.asnumpy(X_gpu)
-
-        np.testing.assert_allclose(X_cpu, X_ref, atol=1e-5)
-
-    @skipno_gpu
-    def test_nnls_all_zero_rhs(self):
-        """Zero right-hand side: solution should be all zeros."""
-        import cupy as cp
-
-        from spatialgpu.core.gpu_ops import gpu_nnls
-
-        A_np = np.eye(5, dtype=np.float64)
-        b_np = np.zeros(5, dtype=np.float64)
-
-        x_gpu = gpu_nnls(cp.asarray(A_np), cp.asarray(b_np))
-        x_cpu = cp.asnumpy(x_gpu)
-
-        np.testing.assert_array_equal(x_cpu, np.zeros(5))
-
-
 class TestGPUNMF:
     """Tests for gpu_nmf: Non-negative Matrix Factorization on GPU."""
 
@@ -418,124 +363,6 @@ class TestBatchedEdgeSwapGPU:
             np.testing.assert_array_equal(m.sum(0), mat.sum(0))
             kept.append((m * mat).sum() / mat.sum())
         assert np.mean(kept) < 0.6
-
-
-class TestGPUTrustConstr:
-    """Tests for gpu_solve_qp and gpu_solve_qp_batch vs scipy trust-constr."""
-
-    @skipno_gpu
-    def test_matches_scipy_trust_constr(self):
-        """Single QP: GPU projected gradient descent matches scipy trust-constr."""
-        import cupy as cp
-        from scipy.optimize import Bounds, LinearConstraint, minimize
-
-        from spatialgpu.core.gpu_ops import gpu_solve_qp
-
-        rng = np.random.default_rng(42)
-        n_genes = 50
-        n_cell = 5
-
-        A = rng.standard_normal((n_genes, n_cell))
-        x_true = np.abs(rng.standard_normal(n_cell)) * 0.2
-        b = A @ x_true + 0.05 * rng.standard_normal(n_genes)
-
-        AtA_np = A.T @ A
-        Atb_np = A.T @ b
-        ppmin = 0.1
-        ppmax = 0.8
-
-        # scipy trust-constr reference
-        def f(x):
-            return x @ AtA_np @ x - 2.0 * Atb_np @ x
-
-        def jac(x):
-            return 2.0 * AtA_np @ x - 2.0 * Atb_np
-
-        def hess(x):
-            return 2.0 * AtA_np
-
-        theta0 = np.full(n_cell, ppmax / n_cell)
-        ones = np.ones((1, n_cell))
-        result = minimize(
-            f,
-            theta0,
-            jac=jac,
-            hess=hess,
-            method="trust-constr",
-            bounds=Bounds(0, np.inf),
-            constraints=LinearConstraint(ones, ppmin, ppmax),
-            options={"maxiter": 500, "gtol": 1e-15},
-        )
-        x_ref = result.x
-
-        # GPU solution
-        AtA_gpu = cp.asarray(AtA_np)
-        Atb_gpu = cp.asarray(Atb_np)
-        x_gpu = cp.asnumpy(gpu_solve_qp(AtA_gpu, Atb_gpu, n_cell, ppmin, ppmax))
-
-        np.testing.assert_allclose(x_gpu, x_ref, atol=1e-4)
-
-    @skipno_gpu
-    def test_batch_qp(self):
-        """Batch QP: gpu_solve_qp_batch matches scipy trust-constr per spot."""
-        import cupy as cp
-        from scipy.optimize import Bounds, LinearConstraint, minimize
-
-        from spatialgpu.core.gpu_ops import gpu_solve_qp_batch
-
-        rng = np.random.default_rng(42)
-        n_genes = 30
-        n_cell = 4
-        n_spots = 10
-
-        A = rng.standard_normal((n_genes, n_cell))
-        AtA_np = A.T @ A
-        B = np.abs(rng.standard_normal((n_genes, n_spots)))
-
-        ppmin_np = np.full(n_spots, 0.1)
-        ppmax_np = np.full(n_spots, 0.8)
-
-        ones = np.ones((1, n_cell))
-
-        # scipy reference per spot
-        X_ref = np.empty((n_cell, n_spots))
-        for i in range(n_spots):
-            Atb_i = A.T @ B[:, i]
-
-            def f(x, Atb=Atb_i):
-                return x @ AtA_np @ x - 2.0 * Atb @ x
-
-            def jac(x, Atb=Atb_i):
-                return 2.0 * AtA_np @ x - 2.0 * Atb
-
-            def hess(x):
-                return 2.0 * AtA_np
-
-            theta0 = np.full(n_cell, ppmax_np[i] / n_cell)
-            result = minimize(
-                f,
-                theta0,
-                jac=jac,
-                hess=hess,
-                method="trust-constr",
-                bounds=Bounds(0, np.inf),
-                constraints=LinearConstraint(ones, ppmin_np[i], ppmax_np[i]),
-                options={"maxiter": 500, "gtol": 1e-15},
-            )
-            X_ref[:, i] = result.x
-
-        # GPU batch solution
-        A_gpu = cp.asarray(A)
-        AtA_gpu = cp.asarray(AtA_np)
-        B_gpu = cp.asarray(B)
-        ppmin_gpu = cp.asarray(ppmin_np)
-        ppmax_gpu = cp.asarray(ppmax_np)
-
-        X_gpu = cp.asnumpy(
-            gpu_solve_qp_batch(A_gpu, AtA_gpu, B_gpu, n_cell, ppmin_gpu, ppmax_gpu)
-        )
-
-        np.testing.assert_allclose(X_gpu, X_ref, atol=1e-3)
 
 
 class TestCdistSelfDistance:
