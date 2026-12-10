@@ -46,8 +46,6 @@ dependencies = [
     "statsmodels>=0.13",
     "matplotlib>=3.5",
     "joblib>=1.0",
-    # deconvolution solvers (solver="auto"): flashregpy.deconv, FlashReg's engine
-    "flashregpy @ git+https://github.com/data2intelligence/FlashRegPy.git@a804844",
 ]
 
 [project.optional-dependencies]
@@ -80,6 +78,12 @@ secact = [
     "lifelines>=0.27",  # survival analysis (secact_coxph_regression, KM plots)
     "pycirclize>=1.0",  # visualize_secact_circle
 ]
+# Deconvolution (spatialgpu.deconvolution.deconvolution and the functions built on it) solves on
+# FlashReg's engine, flashregpy.deconv. FlashRegPy is private until FlashReg's release, so it is
+# optional: without it, deconvolution raises an ImportError naming this extra.
+flashreg = [
+    "flashregpy @ git+https://github.com/data2intelligence/FlashRegPy.git@v0.2.0rc3",
+]
 io = [
     "pyarrow>=10",  # Visium HD tissue_positions.parquet, read_spatial_parquet
     "spatialdata>=0.2",  # export_to_spatialdata
@@ -111,6 +115,9 @@ Homepage = "https://psychemistz.github.io/spatial-gpu/"
 Documentation = "https://psychemistz.github.io/spatial-gpu/"
 Repository = "https://github.com/psychemistz/spatial-gpu"
 Issues = "https://github.com/psychemistz/spatial-gpu/issues"
+
+[tool.hatch.metadata]
+allow-direct-references = true  # the [flashreg] extra is a git URL pinned to a FlashRegPy tag
 
 [tool.hatch.build.targets.wheel]
 packages = ["spatialgpu"]

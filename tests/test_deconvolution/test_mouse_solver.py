@@ -111,6 +111,7 @@ class TestOrganismValidation:
             _validate_organism("rat")
 
 
+@pytest.mark.usefixtures("flashregpy")
 class TestSolverParameter:
 
     def test_solver_auto(self):
@@ -162,36 +163,6 @@ class TestSolverParameter:
             np.testing.assert_almost_equal(result[:, i].sum(), theta_sum[i], decimal=5)
 
 
-class TestConstrOptim:
-
-    def test_simple_quadratic(self):
-        from spatialgpu.deconvolution.constr_optim import constr_optim
-
-        def f(x):
-            return float(x[0] ** 2 + x[1] ** 2)
-
-        ui = np.array([[1, 0], [0, 1], [1, 1]], dtype=np.float64)
-        ci = np.array([0.0, 0.0, 1.0])
-        theta0 = np.array([0.6, 0.6])
-
-        result, fval = constr_optim(theta0, f, ui, ci)
-        np.testing.assert_almost_equal(result, [0.5, 0.5], decimal=2)
-        assert fval < 0.6
-
-    def test_infeasible_start(self):
-        from spatialgpu.deconvolution.constr_optim import constr_optim
-
-        def f(x):
-            return float(x[0] ** 2)
-
-        ui = np.array([[1.0]])
-        ci = np.array([1.0])
-        theta0 = np.array([0.5])
-
-        with pytest.raises(ValueError, match="not in the interior"):
-            constr_optim(theta0, f, ui, ci)
-
-
 class TestSparseUtils:
 
     def test_ensure_dense_sparse(self):
@@ -233,27 +204,43 @@ class TestSparseUtils:
         np.testing.assert_array_equal(result, [4, 6])
 
 
+@pytest.mark.usefixtures("flashregpy")
 class TestFlashRegSolver:
-    """solver="auto" runs flashregpy.deconv; Level 1 there is the scipy two-pass NNLS of ``_solve_nnls``."""
+    """The solver modes run FlashReg's engine: auto -> "exact", r_compat ->
+    "spacet", fast -> "fast" (flashregpy.constrained_deconv)."""
 
-    @pytest.mark.parametrize("seed", [0, 1, 2])
-    def test_auto_level1_matches_scipy_two_pass(self, seed):
+    @pytest.mark.parametrize(
+        "mode, fr_solver", [("auto", "exact"), ("r_compat", "spacet"), ("fast", "fast")]
+    )
+    @pytest.mark.parametrize("level", [1, 2])
+    def test_mode_is_flashregpy_solver(self, mode, fr_solver, level):
+        import flashregpy
+
         import spatialgpu as sp
-        from spatialgpu.deconvolution.core import _solve_constrained_batch, _solve_nnls
+        from spatialgpu.deconvolution.core import (
+            _flashreg_backend,
+            _solve_constrained_batch,
+        )
 
-        rng = np.random.default_rng(seed)
-        n_genes, n_cell, n_spots = 300, 12, 200
+        rng = np.random.default_rng(level)
+        n_genes, n_cell, n_spots = 300, 8, 60
         A = np.abs(rng.normal(size=(n_genes, n_cell))) + 0.01
-        A[:, 1] = A[:, 0] * 0.9 + 0.05 * np.abs(rng.normal(size=n_genes))   # near-collinear pair
-        X = np.abs(rng.normal(size=(n_cell, n_spots))) * (rng.random((n_cell, n_spots)) > 0.4)   # sparse truth
+        X = np.abs(rng.normal(size=(n_cell, n_spots))) * (
+            rng.random((n_cell, n_spots)) > 0.4
+        )
         B = A @ X + rng.normal(scale=0.5, size=(n_genes, n_spots))
-        theta_sum = rng.uniform(0, 1, n_spots)
-        theta_sum[:5] = 0.005                                             # degenerate spots
-        pp_max = rng.uniform(0.3, 1.0, n_spots)                           # the rescale to ppmax binds
+        pp_max = rng.uniform(0.3, 1.0, n_spots)
+        theta_sum = pp_max - 1e-5
+        theta_sum[:5] = 0.005  # degenerate spots
+        pp_min = np.zeros(n_spots) if level == 1 else pp_max - 2e-5
 
         sp.set_backend("cpu")
-        ref = _solve_nnls(A, B, n_cell, theta_sum, pp_max)                # scipy nnls per spot
-        got = _solve_constrained_batch(A, B, n_cell, theta_sum, np.zeros(n_spots), pp_max, solver="auto")
-        sp.set_backend("auto")
-        np.testing.assert_allclose(got, ref, atol=1e-8)
-        assert (got >= 0).all()
+        got = _solve_constrained_batch(
+            A, B, n_cell, theta_sum, pp_min, pp_max, solver=mode
+        )
+        backend = _flashreg_backend(flashregpy, fr_solver)
+        assert backend == ("auto" if fr_solver == "spacet" else "omp")
+        want = flashregpy.constrained_deconv(
+            A, B, theta_sum, pp_min, pp_max, solver=fr_solver, backend=backend
+        )
+        np.testing.assert_array_equal(got, want)

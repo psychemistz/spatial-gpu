@@ -6,6 +6,7 @@ import os
 
 import pytest
 
+from tests._flashreg import require_flashregpy
 from tests._gpu import GPU_AVAILABLE
 
 
@@ -27,3 +28,9 @@ def _restore_backend():
     import spatialgpu as sp
 
     sp.set_backend("auto")
+
+
+@pytest.fixture
+def flashregpy():
+    """flashregpy (FlashReg's engine, which deconvolution needs); skips without it."""
+    return require_flashregpy()

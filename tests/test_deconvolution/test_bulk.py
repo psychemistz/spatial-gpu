@@ -112,6 +112,7 @@ class TestBulkWrapperContract:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("flashregpy")
 class TestBulkWrapperDelegation:
     """The bulk wrapper must produce results identical to a direct
     matched_scrnaseq call on the same inputs."""
@@ -146,6 +147,7 @@ class TestBulkWrapperDelegation:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("flashregpy")
 class TestBulkWrapperOutput:
     def test_uns_spacet_populated(self, matched_data):
         adata, sc_counts, sc_ann, tree = matched_data
@@ -213,6 +215,7 @@ class TestBulkWrapperOutput:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("flashregpy")
 class TestBulkWrapperSparse:
     def test_dense_sparse_equivalence(self, matched_data):
         adata, sc_counts, sc_ann, tree = matched_data
@@ -243,6 +246,7 @@ class TestBulkWrapperSparse:
 
 
 @skipno_gpu
+@pytest.mark.usefixtures("flashregpy")
 class TestBulkWrapperGPU:
     def test_gpu_cpu_match(self, matched_data):
         import spatialgpu as sp
