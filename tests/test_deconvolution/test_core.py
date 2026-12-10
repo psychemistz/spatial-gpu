@@ -486,6 +486,21 @@ class TestFlashRegDependency:
             )
 
     @pytest.mark.usefixtures("flashregpy")
+    @pytest.mark.parametrize("alias, mode", [("exact", "auto"), ("spacet", "r_compat")])
+    def test_flashreg_solver_name_is_an_alias(self, small_visium_adata, alias, mode):
+        import spatialgpu.deconvolution as spacet
+
+        def prop(solver):
+            adata = spacet.deconvolution(
+                small_visium_adata.copy(), cancer_type="BRCA", solver=solver
+            )
+            return adata.uns["spacet"]["deconvolution"]["propMat"]
+
+        want = prop(mode)
+        assert want.size and np.isfinite(want.values).all()
+        pd.testing.assert_frame_equal(prop(alias), want, check_exact=True)
+
+    @pytest.mark.usefixtures("flashregpy")
     def test_unknown_solver_raises(self, small_visium_adata):
         import spatialgpu.deconvolution as spacet
 

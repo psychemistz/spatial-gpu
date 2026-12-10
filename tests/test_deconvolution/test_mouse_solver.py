@@ -244,3 +244,39 @@ class TestFlashRegSolver:
             A, B, theta_sum, pp_min, pp_max, solver=fr_solver, backend=backend
         )
         np.testing.assert_array_equal(got, want)
+
+    @pytest.mark.parametrize("alias, mode", [("exact", "auto"), ("spacet", "r_compat")])
+    @pytest.mark.parametrize("level", [1, 2])
+    def test_flashreg_name_is_an_alias(self, alias, mode, level):
+        import spatialgpu as sp
+        from spatialgpu.deconvolution.core import _solve_constrained_batch
+
+        rng = np.random.default_rng(10 + level)
+        n_genes, n_cell, n_spots = 300, 8, 60
+        A = np.abs(rng.normal(size=(n_genes, n_cell))) + 0.01
+        B = A @ np.abs(rng.normal(size=(n_cell, n_spots))) + rng.normal(
+            scale=0.5, size=(n_genes, n_spots)
+        )
+        pp_max = rng.uniform(0.3, 1.0, n_spots)
+        theta_sum = pp_max - 1e-5
+        pp_min = np.zeros(n_spots) if level == 1 else pp_max - 2e-5
+
+        sp.set_backend("cpu")
+        want = _solve_constrained_batch(
+            A, B, n_cell, theta_sum, pp_min, pp_max, solver=mode
+        )
+        got = _solve_constrained_batch(
+            A, B, n_cell, theta_sum, pp_min, pp_max, solver=alias
+        )
+        assert np.isfinite(want).all() and want.any()
+        np.testing.assert_array_equal(got, want)
+
+
+def test_unknown_solver_lists_every_accepted_name():
+    from spatialgpu.deconvolution.core import _flashreg_solver
+
+    with pytest.raises(ValueError) as e:
+        _flashreg_solver("nnls")
+    for name in ("auto", "r_compat", "fast", "exact", "spacet"):
+        assert repr(name) in str(e.value)
+    assert "'nnls'" in str(e.value)

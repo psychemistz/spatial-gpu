@@ -101,6 +101,8 @@ def deconvolution(
         differ from "auto" by ~0.1.
         "fast": NNLS rescaled to the bound at Level 1, exact at Level 2
         (flashregpy solver "fast").
+        FlashReg's solver names are accepted as aliases: "exact" is "auto" and
+        "spacet" is "r_compat", with identical results.
 
     Returns
     -------
@@ -1042,7 +1044,8 @@ def _spatial_deconv(
 
     ``flashregpy.spacet_deconv`` (SpaCET 1.4.0's SpatialDeconv) does every step;
     ``solver`` "auto" / "r_compat" / "fast" selects its "exact" / "spacet" /
-    "fast" solver. Cross-subject gene weights (``ref["gene_weights"]``, from
+    "fast" solver ("exact" and "spacet" are accepted as aliases of "auto" and
+    "r_compat"). Cross-subject gene weights (``ref["gene_weights"]``, from
     ``deconvolution_matched_scrnaseq``) are not part of SpaCET: then
     ``_spatial_deconv_python`` applies them and solves each level with
     ``flashregpy.constrained_deconv``.
@@ -1236,6 +1239,7 @@ def _solve_constrained_batch(
         passes. "r_compat": its "spacet" solver, SpaCET's constrOptim
         (reproduces R's SpaCET; CPU only). "fast": its "fast" solver, NNLS for
         both passes rescaled to pp_max (pp_min ignored).
+        "exact" and "spacet" are aliases of "auto" and "r_compat".
     """
     flashregpy = _flashregpy()
     fr_solver = _flashreg_solver(solver)
@@ -1251,8 +1255,15 @@ def _solve_constrained_batch(
     )
 
 
-# flashregpy's solver for each of spatial-gpu's solver modes
-_FLASHREG_SOLVERS = {"auto": "exact", "r_compat": "spacet", "fast": "fast"}
+# flashregpy's solver for each of spatial-gpu's solver modes; FlashReg's own
+# names "exact" and "spacet" are aliases of "auto" and "r_compat"
+_FLASHREG_SOLVERS = {
+    "auto": "exact",
+    "r_compat": "spacet",
+    "fast": "fast",
+    "exact": "exact",
+    "spacet": "spacet",
+}
 
 
 def _flashregpy():

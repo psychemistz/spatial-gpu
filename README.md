@@ -103,6 +103,9 @@ Each mode is one of FlashReg's solvers:
 | `"r_compat"` | `spacet` | SpaCET's own `constrOptim` search: identical to R SpaCET 1.4.0 on its goldens | CPU |
 | `"fast"` | `fast` | NNLS rescaled to the bound at Level 1; exact at Level 2 | GPU or CPU |
 
+FlashReg's solver names are accepted as aliases with identical results: `solver="exact"` is `"auto"` and
+`solver="spacet"` is `"r_compat"`.
+
 Changes from spatial-gpu's own solvers, which FlashReg's engine replaced:
 
 - `"auto"` used NNLS with a rescale wherever the lower bound on the sum is 0 (Level 1, and the
