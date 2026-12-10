@@ -425,6 +425,39 @@ class TestParallelSolversIdentical:
         np.testing.assert_array_equal(one, two)
 
 
+@pytest.mark.usefixtures("flashregpy")
+class TestCollinearReference:
+    """#13 review: a reference with collinear columns (a duplicated profile, one
+    a mix of two others, or more cell types than genes) crashed the batched
+    solve ("Singular matrix"). FlashReg's engine falls back to a minimum-norm
+    solve; every solver returns finite, feasible fractions."""
+
+    @staticmethod
+    def _problem(n_genes, seed=0, n_spots=40):
+        rng = np.random.default_rng(seed)
+        k = 6
+        A = rng.gamma(0.5, 2000, (n_genes, k))
+        A[:, 3] = A[:, 1]  # duplicated profile
+        A[:, 4] = 0.5 * A[:, 0] + 0.5 * A[:, 2]  # a mix of two others
+        X = rng.dirichlet(np.ones(k), n_spots).T * 0.7
+        B = (A @ X) * rng.lognormal(0, 0.2, (n_genes, n_spots))
+        return A, B, k, np.full(n_spots, 0.7)
+
+    @pytest.mark.parametrize("n_genes", [150, 4], ids=["collinear", "k>genes"])
+    @pytest.mark.parametrize("level", [1, 2])
+    @pytest.mark.parametrize("solver", ["auto", "r_compat", "fast"])
+    def test_finite_and_feasible(self, solver, level, n_genes):
+        A, B, k, ppmax = self._problem(n_genes)
+        lo = np.zeros(len(ppmax)) if level == 1 else ppmax - 2e-5
+        x = _solve_constrained_batch(A, B, k, ppmax - 1e-5, lo, ppmax, solver=solver)
+        assert x.shape == (k, len(ppmax))
+        assert np.isfinite(x).all()
+        assert (x >= 0).all()
+        assert (x.sum(axis=0) <= ppmax + 1e-9).all()
+        if solver != "fast":  # "fast" ignores pp_min (NNLS rescaled to pp_max)
+            assert (x.sum(axis=0) >= lo - 1e-9).all()
+
+
 class TestFlashRegDependency:
     """flashregpy is the optional extra spatial-gpu[flashreg]."""
 
