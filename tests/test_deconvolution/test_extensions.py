@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from spatialgpu.deconvolution.extensions import generate_ref
+from tests._flashreg import require_flashregpy
 
 
 def _sc_data(n_per_type=30, n_genes=60, seed=0):
@@ -72,6 +73,7 @@ def test_de_fdr_adjusts_over_all_genes():
 @pytest.fixture(scope="module")
 def tumour_rich_deconvolved(tmp_path_factory):
     """Synthetic Visium (10x10) with 60 spots 85% malignant, deconvolved."""
+    require_flashregpy()
     import sys
     from pathlib import Path
 
@@ -92,6 +94,7 @@ def tumour_rich_deconvolved(tmp_path_factory):
 @pytest.fixture(scope="module")
 def subclonal_deconvolved(tmp_path_factory):
     """As tumour_rich_deconvolved, with two tumour subclones (30 spots each)."""
+    require_flashregpy()
     import sys
     from pathlib import Path
 
@@ -197,7 +200,10 @@ def _custom_malignant(adata):
 
 
 class TestCustomScrnaseqMalignant:
-    """M3: the custom-scRNA path, pinned before its helpers were shared."""
+    """M3: the custom-scRNA path, pinned before its helpers were shared.
+
+    Re-recorded when solver="auto" became FlashReg's exact solver (see the
+    golden's base_commit)."""
 
     GOLDEN = Path(__file__).resolve().parents[1] / "data" / "custom_malignant.npz"
 

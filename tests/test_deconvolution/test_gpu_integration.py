@@ -13,25 +13,29 @@ from tests._gpu import gpu_available, skipno_gpu  # noqa: F401
 @skipno_gpu
 class TestGPUDeconvolutionEquivalence:
 
-    def test_nnls_solver_equivalence(self):
-        """GPU NNLS solver matches CPU for synthetic deconvolution."""
+    @pytest.mark.parametrize("solver", ["auto", "fast"])
+    def test_solver_equivalence(self, solver, flashregpy):
+        """FlashReg's GPU solve (cuda_native) matches its CPU solve (omp)."""
         import spatialgpu as sp
-        from spatialgpu.deconvolution.core import _solve_nnls
+        from spatialgpu.deconvolution.core import _solve_constrained_batch
 
         rng = np.random.RandomState(42)
         n_genes, n_cell, n_spots = 100, 8, 50
         A = np.abs(rng.randn(n_genes, n_cell))
         B = np.abs(rng.randn(n_genes, n_spots))
         theta_sum = np.full(n_spots, 0.8)
-        pp_max_arr = np.full(n_spots, 0.9)
+        pp_min = np.full(n_spots, 0.5)
+        pp_max = np.full(n_spots, 0.9)
+        args = (A, B, n_cell, theta_sum, pp_min, pp_max)
 
-        sp.set_backend("cpu")
-        cpu_result = _solve_nnls(A, B, n_cell, theta_sum, pp_max_arr)
-
-        sp.set_backend("gpu")  # raises if the GPU was not detected
-        gpu_result = _solve_nnls(A, B, n_cell, theta_sum, pp_max_arr)
-        np.testing.assert_allclose(gpu_result, cpu_result, atol=1e-4)
-        sp.set_backend("auto")
+        try:
+            sp.set_backend("cpu")
+            cpu_result = _solve_constrained_batch(*args, solver=solver)
+            sp.set_backend("gpu")  # raises if the GPU was not detected
+            gpu_result = _solve_constrained_batch(*args, solver=solver)
+        finally:
+            sp.set_backend("auto")
+        np.testing.assert_allclose(gpu_result, cpu_result, rtol=0, atol=1e-8)
 
     def test_cormat_equivalence(self):
         """GPU cormat matches CPU."""

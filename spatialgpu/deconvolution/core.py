@@ -59,10 +59,6 @@ CHUNK_SIZE = 5000
 THETA_SUM_SLACK = 1e-5
 PP_MIN_SLACK = 2e-5
 
-# Spots whose theta_sum is at most this are not solved: the fraction is split
-# evenly across the cell types (see _degenerate_props)
-DEGENERATE_THETA_SUM = 0.01
-
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -95,13 +91,18 @@ def deconvolution(
     n_jobs : int
         Number of parallel jobs.
     solver : str
-        Optimization solver for constrained deconvolution.
-        "auto" (default): NNLS for Level 1; Level 2 QP solved exactly by a
-        batched interior-point method (same results on CPU and GPU).
-        "r_compat": R's constrOptim for all levels (reproduces R, slower;
-        always runs on CPU). Its Nelder-Mead search can stop short of the
-        optimum, so Level-2 fractions may differ from "auto" by ~0.1.
-        "fast": NNLS/trust-constr for all levels (fastest).
+        Solver for the constrained deconvolution, all of which run on FlashReg's
+        engine (``flashregpy.spacet_deconv``; install ``spatial-gpu[flashreg]``).
+        "auto" (default): the exact optimum of SpaCET's constrained least
+        squares at every level (flashregpy solver "exact"; GPU when active).
+        "r_compat": SpaCET's own constrOptim search (flashregpy solver
+        "spacet"): reproduces R's SpaCET 1.4.0, slower, always on CPU. Its
+        Nelder-Mead search can stop short of the optimum, so fractions may
+        differ from "auto" by ~0.1.
+        "fast": NNLS rescaled to the bound at Level 1, exact at Level 2
+        (flashregpy solver "fast").
+        FlashReg's solver names are accepted as aliases: "exact" is "auto" and
+        "spacet" is "r_compat", with identical results.
 
     Returns
     -------
@@ -141,6 +142,10 @@ def _deconvolution_python(
     solver: str = "auto",
 ) -> tuple[pd.DataFrame, dict, dict]:
     """Full deconvolution pipeline; returns (propMat, malRes, reference used)."""
+    # Stage 2 runs on FlashReg's engine: fail before Stage 1 if it cannot
+    _flashregpy()
+    _flashreg_solver(solver)
+
     counts = _get_counts_genes_by_spots(adata)
     gene_names = np.array(adata.var_names)
     spot_names = np.array(adata.obs_names)
@@ -1035,27 +1040,70 @@ def _spatial_deconv(
     n_jobs: int = 1,
     solver: str = "auto",
 ) -> pd.DataFrame:
-    """Dispatch spatial deconvolution to the appropriate backend.
+    """SpaCET's hierarchical deconvolution (SpatialDeconv), on FlashReg's engine.
 
-    Currently delegates to _spatial_deconv_python; serves as the
-    future extension point for GPU-accelerated deconvolution.
+    ``flashregpy.spacet_deconv`` (SpaCET 1.4.0's SpatialDeconv) does every step;
+    ``solver`` "auto" / "r_compat" / "fast" selects its "exact" / "spacet" /
+    "fast" solver ("exact" and "spacet" are accepted as aliases of "auto" and
+    "r_compat"). Cross-subject gene weights (``ref["gene_weights"]``, from
+    ``deconvolution_matched_scrnaseq``) are not part of SpaCET: then
+    ``_spatial_deconv_python`` applies them and solves each level with
+    ``flashregpy.constrained_deconv``.
+
+    ``mal_prop`` is matched to the spots by name (a spot it does not name is
+    0), and spots with no counts on the reference genes are dropped.
 
     Returns
     -------
     pd.DataFrame : cell_types x spots proportion matrix
     """
-    return _spatial_deconv_python(
+    flashregpy = _flashregpy()
+    fr_solver = _flashreg_solver(solver)
+    if ref.get("gene_weights") is not None:
+        return _spatial_deconv_python(
+            ST,
+            gene_names,
+            spot_names,
+            ref,
+            mal_prop,
+            mal_ref,
+            mode,
+            unidentifiable,
+            macrophage_other,
+            n_jobs,
+            solver=solver,
+        )
+
+    # SpaCET drops a spot whose CPM is NaN (no counts on the reference genes)
+    # and then reads mal_prop by position; dropping those spots here first
+    # keeps mal_prop matched by name.
+    gene_names = np.asarray(gene_names)
+    spot_names = np.asarray(spot_names)
+    ref_genes = set(ref["refProfiles"].index)
+    rows = np.flatnonzero([g in ref_genes for g in gene_names])
+    keep = np.asarray(ST[rows].sum(axis=0)).ravel() != 0
+    if not keep.all():
+        ST, spot_names = ST[:, np.flatnonzero(keep)], spot_names[keep]
+    if isinstance(mal_prop, pd.DataFrame):
+        mal_prop = mal_prop.reindex(columns=spot_names, fill_value=0.0)
+        if isinstance(mal_ref, pd.DataFrame):
+            mal_ref = mal_ref[[t for t in mal_ref.columns if t in mal_prop.index]]
+    else:
+        mal_prop = mal_prop.reindex(spot_names, fill_value=0.0)
+
+    return flashregpy.spacet_deconv(
         ST,
-        gene_names,
-        spot_names,
         ref,
         mal_prop,
         mal_ref,
-        mode,
-        unidentifiable,
-        macrophage_other,
-        n_jobs,
-        solver=solver,
+        mode=mode,
+        unidentifiable=unidentifiable,
+        macrophage_other=macrophage_other,
+        solver=fr_solver,
+        backend=_flashreg_backend(flashregpy, fr_solver),
+        n_cores=n_jobs,
+        gene_names=gene_names,
+        spot_names=spot_names,
     )
 
 
@@ -1072,7 +1120,12 @@ def _spatial_deconv_python(
     n_jobs: int = 1,
     solver: str = "auto",
 ) -> pd.DataFrame:
-    """Python fallback for hierarchical constrained deconvolution."""
+    """Hierarchical deconvolution with cross-subject gene weights.
+
+    SpaCET's SpatialDeconv with the weights applied to the CPM-normalised
+    expression and reference; each level is solved by
+    ``_solve_constrained_batch`` (``flashregpy.constrained_deconv``).
+    """
     reference = ref["refProfiles"].copy()
     signature = ref["sigGenes"].copy()
     tree = ref["lineageTree"].copy()
@@ -1140,7 +1193,8 @@ def _spatial_deconv_python(
             columns=valid_spots,
         )
 
-    # Level 2: Sublineages
+    # Level 2: Sublineages ("fast" is a Level-1 approximation; Level 2 is
+    # exact, as in flashregpy.spacet_deconv)
     prop_mat_l1 = _run_level2_sublineages(
         prop_mat_l1,
         mixture_minus_mal,
@@ -1155,7 +1209,7 @@ def _spatial_deconv_python(
         mode,
         macrophage_other,
         n_jobs,
-        solver,
+        "auto" if solver == "fast" else solver,
     )
 
     # Post-processing: clip [0, 1]
@@ -1172,505 +1226,88 @@ def _solve_constrained_batch(
     n_jobs: int = 1,
     solver: str = "auto",
 ) -> np.ndarray:
-    """Solve constrained least squares for all spots.
+    """SpaCET's two-pass constrained least squares for every spot of one level.
 
-    Two-pass optimization matching R's SpaCET:
-    1. Unweighted least squares
-    2. Weighted by 1/(fitted + 1)
+    ``flashregpy.constrained_deconv``: pass 1 minimises ||A x - b||^2, pass 2
+    the same weighted by 1/(A x1 + 1), with x >= 0 and
+    pp_min <= sum(x) <= pp_max; spots with theta_sum <= 0.01 get theta_sum / k.
 
     Parameters
     ----------
     solver : str
-        "auto" (default): NNLS for ppmin=0; for ppmin>0 the QP is solved
-        exactly (batched interior point, identical on CPU and GPU).
-        "r_compat": R's constrOptim for all levels (reproduces R, slower; its
-        Nelder-Mead search can stop short of the optimum). Always CPU.
-        "fast": Always use NNLS/trust-constr (fastest, lower R concordance).
+        "auto" (default): flashregpy's "exact" solver, the exact optimum of both
+        passes. "r_compat": its "spacet" solver, SpaCET's constrOptim
+        (reproduces R's SpaCET; CPU only). "fast": its "fast" solver, NNLS for
+        both passes rescaled to pp_max (pp_min ignored).
+        "exact" and "spacet" are aliases of "auto" and "r_compat".
     """
-    has_lower_bound = np.any(pp_min_arr > 1e-10)
-
-    if solver == "r_compat":
-        return _solve_constr_optim(
-            A, B, n_cell, theta_sum, pp_min_arr, pp_max_arr, n_jobs
-        )
-    elif solver == "fast":
-        if has_lower_bound:
-            return _solve_trust_constr(
-                A, B, n_cell, theta_sum, pp_min_arr, pp_max_arr, n_jobs
-            )
-        return _solve_nnls(A, B, n_cell, theta_sum, pp_max_arr, n_jobs)
-    else:  # auto
-        if has_lower_bound:
-            return _solve_qp_exact(A, B, n_cell, theta_sum, pp_min_arr, pp_max_arr)
-        return _solve_nnls(A, B, n_cell, theta_sum, pp_max_arr, n_jobs)
-
-
-def _solve_qp_exact(
-    A: np.ndarray,
-    B: np.ndarray,
-    n_cell: int,
-    theta_sum: np.ndarray,
-    pp_min_arr: np.ndarray,
-    pp_max_arr: np.ndarray,
-    chunk_size: int = 4096,
-) -> np.ndarray:
-    """Two-pass constrained least squares (as in R) with exact QP solves.
-
-    Pass 1 minimises ||A x - b||^2, pass 2 the same weighted by
-    1/(A x1 + 1), each subject to x >= 0 and ppmin <= sum(x) <= ppmax.
-    All spots are solved together by ``_qp_box_sum_ipm`` on the GPU when
-    active, else with NumPy (same algorithm).
-    """
-    from spatialgpu.core.backend import get_backend
-
-    if get_backend().is_gpu_active:
-        import cupy as xp
-    else:
-        xp = np
-
-    n_spots = B.shape[1]
-    X = np.empty((n_cell, n_spots))
-    degenerate = theta_sum <= DEGENERATE_THETA_SUM
-    X[:, degenerate] = np.maximum(theta_sum[degenerate], 0) / n_cell
-    todo = np.flatnonzero(~degenerate)
-
-    A_x = xp.asarray(A, dtype=xp.float64)
-    AtA = A_x.T @ A_x
-    for start in range(0, len(todo), chunk_size):
-        idx = todo[start : start + chunk_size]
-        B_x = xp.asarray(B[:, idx], dtype=xp.float64)
-        lo = xp.asarray(pp_min_arr[idx], dtype=xp.float64)
-        hi = xp.asarray(pp_max_arr[idx], dtype=xp.float64)
-        n = len(idx)
-
-        Q = xp.broadcast_to(AtA, (n, n_cell, n_cell))
-        x1 = _qp_box_sum_ipm(Q, -(A_x.T @ B_x).T, lo, hi, xp)
-
-        w = 1.0 / (A_x @ x1.T + 1.0)  # (genes, n)
-        Aw = A_x.T[None, :, :] * w.T[:, None, :]  # (n, k, genes)
-        Qw = Aw @ A_x
-        cw = -xp.einsum("nkg,gn->nk", Aw, B_x)
-        x2 = _qp_box_sum_ipm(Qw, cw, lo, hi, xp)
-
-        X[:, idx] = (xp.asnumpy(x2) if xp is not np else x2).T
-    return X
-
-
-def _degenerate_props(theta_sum: float, n_cell: int) -> np.ndarray:
-    """Even split of a (near-)zero theta_sum, used instead of solving."""
-    return np.full(n_cell, max(theta_sum, 0) / n_cell)
-
-
-def _qp_box_sum_ipm(Q, c, lo, hi, xp=np, n_iter=80, tol=1e-12):
-    """Solve min 0.5 x'Qx + c'x  s.t.  x >= 0, lo <= sum(x) <= hi, batched.
-
-    Mehrotra predictor-corrector interior-point method on all problems at
-    once (Q: (n, k, k), c: (n, k), lo/hi: (n,)) with a fixed iteration count
-    and no host synchronisation, so the same code runs on NumPy and CuPy.
-    The constraints are G x <= h with G = [-I; 1'; -1'], h = [0; hi; -lo].
-    """
-    n, k = c.shape
-    # Per-problem scaling: the solution is unchanged, conditioning improves
-    scale = xp.trace(Q, axis1=1, axis2=2) / k
-    scale = xp.where(scale > 0, scale, 1.0)
-    Q = Q / scale[:, None, None]
-    c = c / scale[:, None]
-    h = xp.concatenate([xp.zeros((n, k)), hi[:, None], -lo[:, None]], axis=1)
-
-    def G(v):  # (n, k) -> (n, k+2)
-        sv = v.sum(axis=1, keepdims=True)
-        return xp.concatenate([-v, sv, -sv], axis=1)
-
-    def Gt(u):  # (n, k+2) -> (n, k)
-        return -u[:, :k] + (u[:, k] - u[:, k + 1])[:, None]
-
-    eye = xp.eye(k)
-    ones = xp.ones((k, k))
-
-    x = ((lo + hi) / (2 * k))[:, None] * xp.ones((n, k))
-    s = h - G(x)
-    s = xp.maximum(s, 1e-8)
-    z = xp.ones_like(s)
-    m = k + 2
-
-    def step_len(v, dv):
-        ratio = xp.where(dv < 0, -v / xp.where(dv < 0, dv, -1.0), xp.inf)
-        return xp.minimum(1.0, ratio.min(axis=1))
-
-    for _ in range(n_iter):
-        rd = xp.einsum("nij,nj->ni", Q, x) + c + Gt(z)
-        rp = G(x) + s - h
-        mu = (s * z).sum(axis=1) / m
-        done = (mu < tol) & (xp.abs(rp).max(axis=1) < 1e-10)
-
-        w = z / s
-        M = Q + w[:, :k, None] * eye + (w[:, k] + w[:, k + 1])[:, None, None] * ones
-
-        def newton(rc, rd=rd, rp=rp, w=w, M=M, s=s, z=z):
-            rhs = -rd - Gt(w * rp - rc / s)
-            dx = xp.linalg.solve(M, rhs[:, :, None])[:, :, 0]
-            dz = w * (G(dx) + rp) - rc / s
-            ds = (-rc - s * dz) / z
-            return dx, ds, dz
-
-        dx, ds, dz = newton(s * z)
-        a = xp.minimum(step_len(s, ds), step_len(z, dz))
-        mu_aff = ((s + a[:, None] * ds) * (z + a[:, None] * dz)).sum(axis=1) / m
-        sigma = (mu_aff / xp.where(mu > 0, mu, 1.0)) ** 3
-        dx, ds, dz = newton(s * z + ds * dz - (sigma * mu)[:, None])
-        a = 0.99 * xp.minimum(step_len(s, ds), step_len(z, dz))
-        a = xp.where(done, 0.0, a)[:, None]
-        x = x + a * dx
-        s = s + a * ds
-        z = z + a * dz
-
-    # Same criterion as `done` above; one host sync after the loop
-    mu = (s * z).sum(axis=1) / m
-    done = (mu < tol) & (xp.abs(G(x) + s - h).max(axis=1) < 1e-10)
-    n_open = int((~done).sum())
-    if n_open:
-        warnings.warn(
-            f"_qp_box_sum_ipm: {n_open} of {n} problems did not converge in "
-            f"{n_iter} iterations",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-    return xp.maximum(x, 0.0)
-
-
-def _map_spots(
-    solve_single, n_spots: int, n_jobs: int, prefer: str = "processes"
-) -> list:
-    """Apply ``solve_single`` to every spot, optionally in parallel.
-
-    Spots are split into ``n_jobs`` contiguous blocks, one task per worker:
-    ``solve_single`` closes over the full mixture matrix, which joblib would
-    otherwise pickle for every task batch (n_jobs=4 was slower than 1).
-    ``prefer="threads"`` suits solvers that release the GIL (scipy nnls) and
-    avoids process start-up; pure-Python solvers need processes.
-    Results keep spot order.
-    """
-    if n_jobs == 1:
-        return [solve_single(i) for i in range(n_spots)]
-
-    from joblib import Parallel, delayed
-
-    blocks = [b for b in np.array_split(np.arange(n_spots), n_jobs) if len(b)]
-    per_block = Parallel(n_jobs=n_jobs, prefer=prefer)(
-        delayed(_solve_block)(solve_single, b) for b in blocks
+    flashregpy = _flashregpy()
+    fr_solver = _flashreg_solver(solver)
+    return flashregpy.constrained_deconv(
+        A,
+        B,
+        theta_sum,
+        pp_min_arr,
+        pp_max_arr,
+        solver=fr_solver,
+        backend=_flashreg_backend(flashregpy, fr_solver),
+        n_cores=n_jobs,
     )
-    return [r for block in per_block for r in block]
 
 
-def _solve_block(solve_single, idx) -> list:
-    return [solve_single(int(i)) for i in idx]
+# flashregpy's solver for each of spatial-gpu's solver modes; FlashReg's own
+# names "exact" and "spacet" are aliases of "auto" and "r_compat"
+_FLASHREG_SOLVERS = {
+    "auto": "exact",
+    "r_compat": "spacet",
+    "fast": "fast",
+    "exact": "exact",
+    "spacet": "spacet",
+}
 
 
-def _solve_nnls(
-    A: np.ndarray,
-    B: np.ndarray,
-    n_cell: int,
-    theta_sum: np.ndarray,
-    pp_max_arr: np.ndarray,
-    n_jobs: int = 1,
-) -> np.ndarray:
-    """Fast NNLS solver for Level 1 (ppmin=0)."""
-    from spatialgpu.core.backend import get_backend
+def _flashregpy():
+    """flashregpy (FlashReg's engine), which solves every deconvolution.
 
-    backend = get_backend()
-    if backend.is_gpu_active:
-        return _solve_nnls_gpu(A, B, n_cell, theta_sum, pp_max_arr)
-
-    from scipy.optimize import nnls
-
-    n_spots = B.shape[1]
-
-    def solve_single(i: int) -> np.ndarray:
-        ts = theta_sum[i]
-        if ts <= DEGENERATE_THETA_SUM:
-            return _degenerate_props(ts, n_cell)
-
-        b = B[:, i]
-        ppmax = float(pp_max_arr[i])
-
-        prop, _ = nnls(A, b)
-        s = np.sum(prop)
-        if s > ppmax and s > 0:
-            prop = prop * (ppmax / s)
-
-        bhat = A @ prop
-        w = 1.0 / np.sqrt(bhat + 1.0)
-        Aw = A * w[:, np.newaxis]
-        bw = b * w
-        prop2, _ = nnls(Aw, bw)
-        s2 = np.sum(prop2)
-        if s2 > ppmax and s2 > 0:
-            prop2 = prop2 * (ppmax / s2)
-
-        return prop2
-
-    # scipy nnls releases the GIL: threads parallelise it without start-up cost
-    results = _map_spots(solve_single, n_spots, n_jobs, prefer="threads")
-
-    return np.column_stack(results)
-
-
-def _solve_nnls_gpu(
-    A: np.ndarray,
-    B: np.ndarray,
-    n_cell: int,
-    theta_sum: np.ndarray,
-    pp_max_arr: np.ndarray,
-) -> np.ndarray:
-    """GPU-accelerated NNLS solver for Level 1 (ppmin=0)."""
-    import cupy as cp
-
-    from spatialgpu.core.gpu_ops import gpu_nnls
-
-    n_spots = B.shape[1]
-    A_gpu = cp.asarray(A, dtype=np.float64)
-    B_gpu = cp.asarray(B, dtype=np.float64)
-
-    results = []
-    for i in range(n_spots):
-        ts = theta_sum[i]
-        if ts <= DEGENERATE_THETA_SUM:
-            results.append(_degenerate_props(ts, n_cell))
-            continue
-
-        b_gpu = B_gpu[:, i]
-        ppmax = float(pp_max_arr[i])
-
-        # Pass 1
-        prop_gpu = gpu_nnls(A_gpu, b_gpu)
-        s = float(cp.sum(prop_gpu))
-        if s > ppmax and s > 0:
-            prop_gpu = prop_gpu * (ppmax / s)
-
-        # Pass 2: weighted
-        bhat_gpu = A_gpu @ prop_gpu
-        w_gpu = 1.0 / cp.sqrt(bhat_gpu + 1.0)
-        Aw_gpu = A_gpu * w_gpu[:, cp.newaxis]
-        bw_gpu = b_gpu * w_gpu
-        prop2_gpu = gpu_nnls(Aw_gpu, bw_gpu)
-        s2 = float(cp.sum(prop2_gpu))
-        if s2 > ppmax and s2 > 0:
-            prop2_gpu = prop2_gpu * (ppmax / s2)
-
-        results.append(cp.asnumpy(prop2_gpu))
-
-    return np.column_stack(results)
-
-
-def _solve_constr_optim(
-    A: np.ndarray,
-    B: np.ndarray,
-    n_cell: int,
-    theta_sum: np.ndarray,
-    pp_min_arr: np.ndarray,
-    pp_max_arr: np.ndarray,
-    n_jobs: int = 1,
-) -> np.ndarray:
-    """R-compatible solver using constrOptim (Nelder-Mead + log-barrier).
-
-    Matches R's stats::constrOptim(grad=NULL) for Level 2 deconvolution.
-    Two-pass: unweighted LS, then weighted by 1/(fitted + 1). Runs on CPU.
+    It is the optional extra ``spatial-gpu[flashreg]``; without it this raises
+    an ImportError that names the extra.
     """
-
-    from spatialgpu.deconvolution.constr_optim import constr_optim
-
-    n_spots = B.shape[1]
-
-    # Constraint matrix: x_i >= 0, sum(x) >= ppmin, sum(x) <= ppmax
-    ui = np.vstack([np.eye(n_cell), np.ones((1, n_cell)), -np.ones((1, n_cell))])
-
-    def solve_single(i: int) -> np.ndarray:
-        ts = theta_sum[i]
-        if ts <= DEGENERATE_THETA_SUM:
-            return _degenerate_props(ts, n_cell)
-
-        b = B[:, i]
-        ppmin = float(pp_min_arr[i])
-        ppmax = float(pp_max_arr[i])
-
-        # Initial point: thetaSum/nCell (matches R exactly)
-        theta0 = np.full(n_cell, ts / n_cell)
-        ci = np.concatenate([np.zeros(n_cell), [ppmin], [-ppmax]])
-
-        # Pass 1: unweighted least squares
-        def f0(x, A_mat, b_vec):
-            return float(np.sum((A_mat @ x - b_vec) ** 2))
-
-        try:
-            prop, _ = constr_optim(theta0, f0, ui, ci, args=(A, b))
-        except (ValueError, RuntimeError):
-            prop = theta0.copy()
-
-        # Pass 2: weighted by 1/(fitted + 1), same initial theta (matches R)
-        bhat = A @ prop
-
-        def fw(x, A_mat, b_vec):
-            return float(np.sum((A_mat @ x - b_vec) ** 2 / (bhat + 1.0)))
-
-        try:
-            prop2, _ = constr_optim(theta0, fw, ui, ci, args=(A, b))
-        except (ValueError, RuntimeError):
-            prop2 = prop
-
-        return np.clip(prop2, 0.0, None)
-
-    results = _map_spots(solve_single, n_spots, n_jobs)
-
-    return np.column_stack(results)
+    try:
+        import flashregpy
+    except ModuleNotFoundError as e:
+        if (e.name or "").split(".")[0] != "flashregpy":
+            raise
+        raise ImportError(
+            "spatial-gpu's deconvolution runs on FlashReg's engine (flashregpy), "
+            'which is not installed. Install it with: pip install "spatial-gpu[flashreg]"'
+        ) from e
+    return flashregpy
 
 
-def _solve_trust_constr(
-    A: np.ndarray,
-    B: np.ndarray,
-    n_cell: int,
-    theta_sum: np.ndarray,
-    pp_min_arr: np.ndarray,
-    pp_max_arr: np.ndarray,
-    n_jobs: int = 1,
-) -> np.ndarray:
-    """Trust-constr solver for Level 2 (ppmin>0, needs both bounds)."""
+def _flashreg_solver(solver: str) -> str:
+    if solver not in _FLASHREG_SOLVERS:
+        raise ValueError(
+            f"solver must be one of {sorted(_FLASHREG_SOLVERS)}, got {solver!r}"
+        )
+    return _FLASHREG_SOLVERS[solver]
+
+
+def _flashreg_backend(flashregpy, fr_solver: str) -> str:
+    """flashregpy's backend for spatial-gpu's active backend.
+
+    GPU active: "auto" (cuda_native, else omp, else NumPy). CPU: the compiled
+    omp kernel when it loads, else the NumPy reference. The "spacet" solver
+    runs on the CPU only ("auto").
+    """
     from spatialgpu.core.backend import get_backend
 
-    backend = get_backend()
-    if backend.is_gpu_active:
-        return _solve_trust_constr_gpu(A, B, n_cell, theta_sum, pp_min_arr, pp_max_arr)
-
-    import warnings
-
-    from scipy.optimize import Bounds, LinearConstraint, minimize
-
-    n_spots = B.shape[1]
-
-    AtA = A.T @ A
-    At = A.T
-    two_AtA = 2.0 * AtA
-    bnds = Bounds(lb=np.zeros(n_cell), ub=np.full(n_cell, np.inf))
-    sum_row = np.ones((1, n_cell))
-
-    def solve_single(i: int) -> np.ndarray:
-        ts = theta_sum[i]
-        if ts <= DEGENERATE_THETA_SUM:
-            return _degenerate_props(ts, n_cell)
-
-        b = B[:, i]
-        ppmin = float(pp_min_arr[i])
-        ppmax = float(pp_max_arr[i])
-
-        theta0 = np.full(n_cell, 0.5 * ts / n_cell)
-        lc = LinearConstraint(sum_row, lb=ppmin, ub=ppmax)
-
-        Atb = At @ b
-
-        def f0(th):
-            return float(th @ AtA @ th - 2.0 * Atb @ th)
-
-        def g0(th):
-            return 2.0 * (AtA @ th - Atb)
-
-        def h0(th):
-            return two_AtA
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            res1 = minimize(
-                f0,
-                theta0,
-                jac=g0,
-                hess=h0,
-                method="trust-constr",
-                bounds=bnds,
-                constraints=lc,
-                options={"maxiter": 500, "gtol": 1e-15},
-            )
-        prop = np.clip(res1.x, 0.0, None)
-
-        bhat = A @ prop
-        w = 1.0 / (bhat + 1.0)
-        Aw = A * np.sqrt(w[:, np.newaxis])
-        bw = b * np.sqrt(w)
-        AtwAw = Aw.T @ Aw
-        Atwbw = Aw.T @ bw
-        two_AtwAw = 2.0 * AtwAw
-
-        def fw(th):
-            return float(th @ AtwAw @ th - 2.0 * Atwbw @ th)
-
-        def gw(th):
-            return 2.0 * (AtwAw @ th - Atwbw)
-
-        def hw(th):
-            return two_AtwAw
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            res2 = minimize(
-                fw,
-                theta0,
-                jac=gw,
-                hess=hw,
-                method="trust-constr",
-                bounds=bnds,
-                constraints=lc,
-                options={"maxiter": 500, "gtol": 1e-15},
-            )
-        return np.clip(res2.x, 0.0, None)
-
-    results = _map_spots(solve_single, n_spots, n_jobs)
-
-    return np.column_stack(results)
-
-
-def _solve_trust_constr_gpu(
-    A: np.ndarray,
-    B: np.ndarray,
-    n_cell: int,
-    theta_sum: np.ndarray,
-    pp_min_arr: np.ndarray,
-    pp_max_arr: np.ndarray,
-) -> np.ndarray:
-    """GPU-accelerated trust-constr solver for Level 2 (ppmin>0)."""
-    import cupy as cp
-
-    from spatialgpu.core.gpu_ops import gpu_solve_qp
-
-    n_spots = B.shape[1]
-    A_gpu = cp.asarray(A, dtype=np.float64)
-    B_gpu = cp.asarray(B, dtype=np.float64)
-    AtA_gpu = A_gpu.T @ A_gpu
-
-    results = []
-    for i in range(n_spots):
-        ts = theta_sum[i]
-        if ts <= DEGENERATE_THETA_SUM:
-            results.append(_degenerate_props(ts, n_cell))
-            continue
-
-        b_gpu = B_gpu[:, i]
-        ppmin = float(pp_min_arr[i])
-        ppmax = float(pp_max_arr[i])
-
-        # Pass 1
-        Atb_gpu = A_gpu.T @ b_gpu
-        prop_gpu = gpu_solve_qp(AtA_gpu, Atb_gpu, n_cell, ppmin, ppmax)
-
-        # Pass 2: weighted
-        bhat_gpu = A_gpu @ prop_gpu
-        w_gpu = 1.0 / (bhat_gpu + 1.0)
-        sqrt_w = cp.sqrt(w_gpu)
-        Aw_gpu = A_gpu * sqrt_w[:, cp.newaxis]
-        bw_gpu = b_gpu * sqrt_w
-        AtA_w_gpu = Aw_gpu.T @ Aw_gpu
-        Atb_w_gpu = Aw_gpu.T @ bw_gpu
-        prop2_gpu = gpu_solve_qp(AtA_w_gpu, Atb_w_gpu, n_cell, ppmin, ppmax)
-
-        results.append(cp.asnumpy(cp.maximum(prop2_gpu, 0.0)))
-
-    return np.column_stack(results)
+    if fr_solver == "spacet" or get_backend().is_gpu_active:
+        return "auto"
+    try:
+        flashregpy.resolve_backend("omp")
+    except ImportError:
+        return "numpy"
+    return "omp"
 
 
 def _compute_mal_ref(

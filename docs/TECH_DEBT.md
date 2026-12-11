@@ -588,7 +588,6 @@ the .gitignore cleanup (D-L7).
 - **D-L1 · public functions that nothing uses** (not in any `__init__`; no production caller). Deprecate,
   then remove?
   - `gpu_bipartite_edge_swap`: duplicates the CPU swap and is superseded by the batch version
-  - `gpu_nnls_batch`, `gpu_solve_qp_batch`
   - `graph.utils.{compute_graph_laplacian, subsample_graph, graph_connected_components, filter_edges_by_distance}`.
     The last one raises IndexError on mismatched sparsity, and the Laplacian differs from scipy.
   - `array_utils.{ensure_contiguous, as_float32, as_float64, chunked_operation, sparse_to_dense_chunked}`

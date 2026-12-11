@@ -112,6 +112,7 @@ class TestCPMLog2Center:
         np.testing.assert_allclose(cpm.sum(axis=0), 1e6)
 
 
+@pytest.mark.usefixtures("flashregpy")
 class TestConstrainedOptimization:
     def test_simple_2cell(self):
         """Simple 2-cell-type deconvolution."""
@@ -227,32 +228,39 @@ def test_normalize_level1_alt_fully_malignant_spot_is_zero_not_nan():
     np.testing.assert_allclose(out["s1"].values, [0.4, 0.45, 0.15])
 
 
-def test_r_compat_uses_constr_optim_even_when_gpu_active(monkeypatch):
-    """solver='r_compat' promises R's constrOptim, not the GPU approximation."""
+@pytest.mark.usefixtures("flashregpy")
+def test_r_compat_runs_spacet_on_cpu_even_when_gpu_active(monkeypatch):
+    """solver='r_compat' is SpaCET's constrOptim (flashregpy "spacet"), CPU only."""
     import types
 
+    import flashregpy
+
     import spatialgpu.core.backend as backend_mod
-    import spatialgpu.deconvolution.core as core
 
     rng = np.random.default_rng(0)
     A = rng.random((30, 3))
     B = A @ rng.dirichlet([1, 1, 1], 4).T * 0.7
-    theta_sum = np.full(4, 0.7)
+    theta_sum = np.full(4, 0.7 - 1e-5)  # constrOptim starts inside the region
     pp_min = np.full(4, 0.01)
     pp_max = np.full(4, 0.7)
     expected = _solve_constrained_batch(
         A, B, 3, theta_sum, pp_min, pp_max, solver="r_compat"
     )
 
-    def _no_gpu_qp(*args, **kwargs):
-        raise AssertionError("approximate GPU solver used for r_compat")
+    calls = []
+    orig = flashregpy.constrained_deconv
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs)
+        return orig(*args, **kwargs)
 
     fake = types.SimpleNamespace(is_gpu_active=True)
     monkeypatch.setattr(backend_mod, "get_backend", lambda: fake)
-    monkeypatch.setattr(core, "_solve_trust_constr_gpu", _no_gpu_qp)
+    monkeypatch.setattr(flashregpy, "constrained_deconv", spy)
     got = _solve_constrained_batch(
         A, B, 3, theta_sum, pp_min, pp_max, solver="r_compat"
     )
+    assert [(c["solver"], c["backend"]) for c in calls] == [("spacet", "auto")]
     np.testing.assert_array_equal(got, expected)
 
 
@@ -289,8 +297,9 @@ def _enumerate_qp(Q, c, lo, hi):
     return best
 
 
+@pytest.mark.usefixtures("flashregpy")
 class TestExactQP:
-    """Batched interior-point solver for the Level-2 QP (NumPy/CuPy)."""
+    """FlashReg's exact QP (flashregpy.qp_box_sum), which solver="auto" runs."""
 
     @staticmethod
     def _problems(n, k, band, seed):
@@ -307,7 +316,9 @@ class TestExactQP:
     @pytest.mark.parametrize("band", [2e-5, 0.5])
     @pytest.mark.parametrize("k", [2, 4, 6])
     def test_matches_enumeration(self, k, band):
-        from spatialgpu.deconvolution.core import _qp_box_sum_ipm
+        from flashregpy.deconv import (
+            qp_box_sum as _qp_box_sum_ipm,  # moved to FlashReg's engine
+        )
 
         Q, c, lo, hi = self._problems(25, k, band, seed=k)
         x = _qp_box_sum_ipm(Q, c, lo, hi, xp=np)
@@ -316,25 +327,14 @@ class TestExactQP:
             np.testing.assert_allclose(x[i], ref, atol=1e-7, err_msg=f"spot {i}")
 
     def test_feasible(self):
-        from spatialgpu.deconvolution.core import _qp_box_sum_ipm
+        from flashregpy.deconv import (
+            qp_box_sum as _qp_box_sum_ipm,  # moved to FlashReg's engine
+        )
 
         Q, c, lo, hi = self._problems(50, 5, 2e-5, seed=9)
         x = _qp_box_sum_ipm(Q, c, lo, hi, xp=np)
         assert (x >= 0).all()
         assert (x.sum(1) >= lo - 1e-9).all() and (x.sum(1) <= hi + 1e-9).all()
-
-    def test_warns_when_not_converged(self):
-        """L3: unconverged problems are reported, not returned silently."""
-        import warnings
-
-        from spatialgpu.deconvolution.core import _qp_box_sum_ipm
-
-        Q, c, lo, hi = self._problems(20, 4, 0.5, seed=3)
-        with pytest.warns(RuntimeWarning, match="did not converge"):
-            _qp_box_sum_ipm(Q, c, lo, hi, xp=np, n_iter=2)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", RuntimeWarning)
-            _qp_box_sum_ipm(Q, c, lo, hi, xp=np)
 
     def test_auto_level2_never_worse_than_constr_optim(self):
         """Exact 'auto' reaches an objective <= R's constrOptim ('r_compat')."""
@@ -375,6 +375,7 @@ def small_visium_adata(tmp_path_factory):
     return spacet.quality_control(spacet.create_spacet_object_10x(str(d)))
 
 
+@pytest.mark.usefixtures("flashregpy")
 class TestStoredReference:
     """H1: uns['spacet']['deconvolution']['Ref'] is the reference actually used."""
 
@@ -399,6 +400,7 @@ class TestStoredReference:
         assert sorted(load_comb_ref()["lineageTree"]) == before
 
 
+@pytest.mark.usefixtures("flashregpy")
 class TestParallelSolversIdentical:
     """M1: n_jobs > 1 gives exactly the n_jobs=1 result."""
 
@@ -411,25 +413,104 @@ class TestParallelSolversIdentical:
             @ (rng.dirichlet(np.ones(k), n_spots).T * 0.7)
             * rng.lognormal(0, 0.2, (120, n_spots))
         )
-        ts = np.full(n_spots, 0.7)
-        ts[0] = 0.0  # a degenerate spot
-        return A, B, k, ts, ts - 2e-5, ts
+        hi = np.full(n_spots, 0.7)
+        hi[0] = 0.0  # a degenerate spot
+        return A, B, k, hi - 1e-5, hi - 2e-5, hi
 
-    @pytest.mark.parametrize(
-        "solver", ["_solve_nnls", "_solve_constr_optim", "_solve_trust_constr"]
-    )
+    @pytest.mark.parametrize("solver", ["auto", "r_compat", "fast"])
     def test_n_jobs_identical(self, solver):
-        import spatialgpu.deconvolution.core as core
-
         A, B, k, ts, lo, hi = self._problem()
-        fn = getattr(core, solver)
-        if solver == "_solve_nnls":
-            one, two = fn(A, B, k, ts, hi, 1), fn(A, B, k, ts, hi, 2)
-        else:
-            one, two = fn(A, B, k, ts, lo, hi, 1), fn(A, B, k, ts, lo, hi, 2)
+        one = _solve_constrained_batch(A, B, k, ts, lo, hi, n_jobs=1, solver=solver)
+        two = _solve_constrained_batch(A, B, k, ts, lo, hi, n_jobs=2, solver=solver)
         np.testing.assert_array_equal(one, two)
 
 
+@pytest.mark.usefixtures("flashregpy")
+class TestCollinearReference:
+    """#13 review: a reference with collinear columns (a duplicated profile, one
+    a mix of two others, or more cell types than genes) crashed the batched
+    solve ("Singular matrix"). FlashReg's engine falls back to a minimum-norm
+    solve; every solver returns finite, feasible fractions."""
+
+    @staticmethod
+    def _problem(n_genes, seed=0, n_spots=40):
+        rng = np.random.default_rng(seed)
+        k = 6
+        A = rng.gamma(0.5, 2000, (n_genes, k))
+        A[:, 3] = A[:, 1]  # duplicated profile
+        A[:, 4] = 0.5 * A[:, 0] + 0.5 * A[:, 2]  # a mix of two others
+        X = rng.dirichlet(np.ones(k), n_spots).T * 0.7
+        B = (A @ X) * rng.lognormal(0, 0.2, (n_genes, n_spots))
+        return A, B, k, np.full(n_spots, 0.7)
+
+    @pytest.mark.parametrize("n_genes", [150, 4], ids=["collinear", "k>genes"])
+    @pytest.mark.parametrize("level", [1, 2])
+    @pytest.mark.parametrize("solver", ["auto", "r_compat", "fast"])
+    def test_finite_and_feasible(self, solver, level, n_genes):
+        A, B, k, ppmax = self._problem(n_genes)
+        lo = np.zeros(len(ppmax)) if level == 1 else ppmax - 2e-5
+        x = _solve_constrained_batch(A, B, k, ppmax - 1e-5, lo, ppmax, solver=solver)
+        assert x.shape == (k, len(ppmax))
+        assert np.isfinite(x).all()
+        assert (x >= 0).all()
+        assert (x.sum(axis=0) <= ppmax + 1e-9).all()
+        if solver != "fast":  # "fast" ignores pp_min (NNLS rescaled to pp_max)
+            assert (x.sum(axis=0) >= lo - 1e-9).all()
+
+
+class TestFlashRegDependency:
+    """flashregpy is the optional extra spatial-gpu[flashreg]."""
+
+    def test_import_spatialgpu_without_flashregpy(self):
+        import subprocess
+        import sys
+
+        # flashregpy blocked: importing it at package import time would fail here
+        code = (
+            "import sys; sys.modules['flashregpy'] = None; "
+            "import spatialgpu, spatialgpu.deconvolution"
+        )
+        subprocess.run([sys.executable, "-c", code], check=True)
+
+    def test_deconvolution_names_the_extra(self, monkeypatch, small_visium_adata):
+        import sys
+
+        import spatialgpu.deconvolution as spacet
+
+        monkeypatch.setitem(sys.modules, "flashregpy", None)
+        with pytest.raises(ImportError, match=r"spatial-gpu\[flashreg\]"):
+            spacet.deconvolution(small_visium_adata.copy(), cancer_type="BRCA")
+        with pytest.raises(ImportError, match=r"spatial-gpu\[flashreg\]"):
+            _solve_constrained_batch(
+                np.ones((3, 2)), np.ones((3, 1)), 2, np.ones(1), np.zeros(1), np.ones(1)
+            )
+
+    @pytest.mark.usefixtures("flashregpy")
+    @pytest.mark.parametrize("alias, mode", [("exact", "auto"), ("spacet", "r_compat")])
+    def test_flashreg_solver_name_is_an_alias(self, small_visium_adata, alias, mode):
+        import spatialgpu.deconvolution as spacet
+
+        def prop(solver):
+            adata = spacet.deconvolution(
+                small_visium_adata.copy(), cancer_type="BRCA", solver=solver
+            )
+            return adata.uns["spacet"]["deconvolution"]["propMat"]
+
+        want = prop(mode)
+        assert want.size and np.isfinite(want.values).all()
+        pd.testing.assert_frame_equal(prop(alias), want, check_exact=True)
+
+    @pytest.mark.usefixtures("flashregpy")
+    def test_unknown_solver_raises(self, small_visium_adata):
+        import spatialgpu.deconvolution as spacet
+
+        with pytest.raises(ValueError, match="solver must be one of"):
+            spacet.deconvolution(
+                small_visium_adata.copy(), cancer_type="BRCA", solver="nnls"
+            )
+
+
+@pytest.mark.usefixtures("flashregpy")
 class TestLargeDatasetPath:
     """M2: the >LARGE_DATASET_THRESHOLD path (large malignant inference, chunked
     Stage 2) runs and recovers known fractions. Thresholds are lowered so a
@@ -474,6 +555,7 @@ class TestLargeDatasetPath:
             assert r > (0.4 if ct == "Malignant" else 0.6), (ct, r)
 
 
+@pytest.mark.usefixtures("flashregpy")
 class TestSeqDepthFallbackWarning:
     """N2: falling back to the sequencing-depth signature is reported.
 

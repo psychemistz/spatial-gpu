@@ -29,6 +29,7 @@ pytest.importorskip("scanpy")
 sys.path.insert(0, str(Path(__file__).parent))
 from _synthetic_visium import make_counts, make_truth, write_visium_dir  # noqa: E402
 
+from tests._flashreg import require_flashregpy
 from tests._gpu import gpu_available as _gpu_available  # noqa: F401
 from tests._gpu import skipno_gpu
 
@@ -71,6 +72,7 @@ def visium_dir(truth, tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def quickstart_cpu(visium_dir):
+    require_flashregpy()
     import spatialgpu as sp
 
     sp.set_backend("cpu")
@@ -276,6 +278,7 @@ def small_visium_dir(tmp_path_factory):
 @pytest.fixture(scope="module")
 def deconvolved_small(small_visium_dir):
     """Small deconvolved object (CPU) used as input to downstream steps."""
+    require_flashregpy()
     import spatialgpu as sp
     import spatialgpu.deconvolution as spacet
 
@@ -292,11 +295,15 @@ def _case_deconvolution(mp, small_visium_dir, deconvolved_small):
     import spatialgpu.core.gpu_ops as g
     import spatialgpu.deconvolution as spacet
 
-    spies = [_Spy(mp, g, n) for n in ("gpu_nnls", "gpu_solve_qp", "gpu_cormat")]
+    flashregpy = require_flashregpy()
+    # Stage 1 (gpu_cormat) and Stage 2 (FlashReg's engine on its GPU backend)
+    spies = [_Spy(mp, g, "gpu_cormat"), _Spy(mp, flashregpy, "spacet_deconv")]
     adata = spacet.quality_control(
         spacet.create_spacet_object_10x(str(small_visium_dir))
     )
     spacet.deconvolution(adata, cancer_type="BRCA")
+    spies[1].calls = [c for c in spies[1].calls if c.get("backend") == "auto"]
+    assert spies[0].calls and spies[1].calls
     return spies
 
 
@@ -458,6 +465,7 @@ def test_gpu_table_function_uses_gpu(
 class TestQuickStartGPUMatchesCPU:
     @pytest.fixture(scope="class")
     def quickstart_gpu(self, visium_dir):
+        require_flashregpy()
         import spatialgpu as sp
 
         sp.set_backend("gpu")

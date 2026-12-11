@@ -16,7 +16,15 @@ pip install spatial-gpu            # CPU
 pip install spatial-gpu[cuda]      # GPU (CUDA 12.x)
 pip install spatial-gpu[secact]    # + SecAct
 pip install spatial-gpu[all]       # Everything
+pip install "spatial-gpu[flashreg]"  # + deconvolution (FlashReg's engine)
 ```
+
+Deconvolution (`deconvolution` and the `deconvolution_*` functions) solves on
+[FlashReg](https://github.com/data2intelligence/FlashRegPy)'s engine, `flashregpy`, installed by the
+`flashreg` extra (pinned to the FlashRegPy tag `v0.2.0rc3`). FlashRegPy is private until FlashReg's
+release, so the extra needs access to that repository and `[all]` does not include it. Without
+`flashregpy`, `import spatialgpu` and every other step work; deconvolution raises an `ImportError`
+that names the extra.
 
 ### Docker
 
@@ -65,7 +73,7 @@ GPU is used automatically when CuPy is installed. Every pipeline step has a GPU 
 
 | Function | What it accelerates |
 |----------|-------------------|
-| `deconvolution` | NNLS + constrained QP solver |
+| `deconvolution` | Constrained least squares on FlashReg's CUDA kernel |
 | `cormat` | Spearman/Pearson correlation |
 | `cci_colocalization` | Pairwise Spearman |
 | `cci_lr_network_score` | Bipartite edge swap + permutation scoring |
@@ -83,6 +91,36 @@ sp.set_backend("auto")  # GPU if available, else CPU
 sp.set_backend("gpu")   # Force GPU (raises if unavailable)
 sp.set_backend("cpu")   # Force CPU
 ```
+
+## Deconvolution solvers
+
+`deconvolution(..., solver=...)` runs SpaCET 1.4.0's `SpatialDeconv` as `flashregpy.spacet_deconv`.
+Each mode is one of FlashReg's solvers:
+
+| Mode (`solver=`) | FlashReg solver | What it computes | Device |
+|----------|-----------------|------------------|--------|
+| `"auto"` (default) | `exact` | The exact optimum of SpaCET's constrained least squares, both passes, every level | GPU (CUDA kernel) or CPU (OpenMP kernel) |
+| `"r_compat"` | `spacet` | SpaCET's own `constrOptim` search: identical to R SpaCET 1.4.0 on its goldens | CPU |
+| `"fast"` | `fast` | NNLS rescaled to the bound at Level 1; exact at Level 2 | GPU or CPU |
+
+FlashReg's solver names are accepted as aliases with identical results: `solver="exact"` is `"auto"` and
+`solver="spacet"` is `"r_compat"`.
+
+Changes from spatial-gpu's own solvers, which FlashReg's engine replaced:
+
+- `"auto"` used NNLS with a rescale wherever the lower bound on the sum is 0 (Level 1, and the
+  Macrophage sub-lineages when `MacrophageOther` is on) and the exact QP elsewhere. It is now the exact
+  QP everywhere. A fraction changes only on a spot whose NNLS fractions summed above the bound.
+- A spot with no non-malignant fraction left (`theta_sum <= 0.01`) is split as SpaCET splits it,
+  `theta_sum / k` before the final clip, so a fully malignant spot reports `Unidentifiable` = 1e-5
+  (it was 0).
+- `"r_compat"` was a port of R's `constrOptim`. It now runs FlashReg's clean-room implementation, which
+  reproduces SpaCET 1.4.0 exactly on its golden outputs. A spot whose start lies outside the
+  constraint region raises a `ValueError`; before, it returned the start point.
+- `"fast"` solved Level 2 by NNLS, trust-constr (CPU) or projected gradient (GPU). Level 2 is now exact.
+- An unknown `solver` raises a `ValueError`; before, it ran `"auto"`.
+- A reference with collinear profiles (a duplicated profile, or more cell types than genes) no longer
+  fails the Level-2 solve.
 
 ## Citation
 
