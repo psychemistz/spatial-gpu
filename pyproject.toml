@@ -41,6 +41,7 @@ dependencies = [
     "squidpy>=1.2",
     "scikit-learn>=1.0",
     "networkx>=2.6",
+    "scikit-image>=0.19",  # regionprops perimeter (segmentation circularity)
     "tqdm>=4.62",
     # imported at module level by spatialgpu.deconvolution
     "statsmodels>=0.13",

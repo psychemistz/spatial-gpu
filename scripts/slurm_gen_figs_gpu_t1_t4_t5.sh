@@ -41,17 +41,12 @@ ls -la data/Visium_BC/filtered_feature_bc_matrix.h5 || { echo "ERROR: Visium_BC 
 # Tutorial 1: Visium Breast Cancer (full pipeline)
 echo ""
 echo "=== Tutorial 1: Visium BC ==="
-python docs/generate_figures.py 2>&1
+python docs/run_full_tutorial_t1.py 2>&1
 
-# Tutorial 4: Gene Set Score (uses Visium_BC data)
+# Tutorials 4 + 5: Gene Set Score and Spatial Correlation (Visium_BC data)
 echo ""
-echo "=== Tutorial 4: GeneSetScore ==="
-python docs/generate_all_figures.py 4 2>&1
-
-# Tutorial 5: Spatial Correlation (uses Visium_BC data)
-echo ""
-echo "=== Tutorial 5: SpatialCorrelation ==="
-python docs/generate_all_figures.py 5 2>&1
+echo "=== Tutorials 4 + 5: GeneSetScore, SpatialCorrelation ==="
+python docs/run_full_tutorial_t4_t5.py 2>&1
 
 echo ""
 echo "--- Generated figures ---"
