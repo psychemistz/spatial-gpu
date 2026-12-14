@@ -321,7 +321,7 @@ class TestExactQP:
         )
 
         Q, c, lo, hi = self._problems(25, k, band, seed=k)
-        x = _qp_box_sum_ipm(Q, c, lo, hi, xp=np)
+        x = _qp_box_sum_ipm(Q, c, lo, hi)
         for i in range(len(c)):
             ref = _enumerate_qp(Q[i], c[i], lo[i], hi[i])
             np.testing.assert_allclose(x[i], ref, atol=1e-7, err_msg=f"spot {i}")
@@ -332,7 +332,7 @@ class TestExactQP:
         )
 
         Q, c, lo, hi = self._problems(50, 5, 2e-5, seed=9)
-        x = _qp_box_sum_ipm(Q, c, lo, hi, xp=np)
+        x = _qp_box_sum_ipm(Q, c, lo, hi)
         assert (x >= 0).all()
         assert (x.sum(1) >= lo - 1e-9).all() and (x.sum(1) <= hi + 1e-9).all()
 

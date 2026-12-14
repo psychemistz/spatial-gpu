@@ -21,7 +21,7 @@ pip install "spatial-gpu[flashreg]"  # + deconvolution (FlashReg's engine)
 
 Deconvolution (`deconvolution` and the `deconvolution_*` functions) solves on
 [FlashReg](https://github.com/data2intelligence/FlashRegPy)'s engine, `flashregpy`, installed by the
-`flashreg` extra (pinned to the FlashRegPy tag `v0.2.0rc3`). FlashRegPy is private until FlashReg's
+`flashreg` extra (pinned to the FlashRegPy tag `v0.3.0`). FlashRegPy is private until FlashReg's
 release, so the extra needs access to that repository and `[all]` does not include it. Without
 `flashregpy`, `import spatialgpu` and every other step work; deconvolution raises an `ImportError`
 that names the extra.

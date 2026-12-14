@@ -82,7 +82,7 @@ secact = [
 # FlashReg's engine, flashregpy.deconv. FlashRegPy is private until FlashReg's release, so it is
 # optional: without it, deconvolution raises an ImportError naming this extra.
 flashreg = [
-    "flashregpy @ git+https://github.com/data2intelligence/FlashRegPy.git@v0.2.0rc3",
+    "flashregpy @ git+https://github.com/data2intelligence/FlashRegPy.git@v0.3.0",
 ]
 io = [
     "pyarrow>=10",  # Visium HD tissue_positions.parquet, read_spatial_parquet
