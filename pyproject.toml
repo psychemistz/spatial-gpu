@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "GPU-accelerated spatial omics analysis framework compatible with scverse ecosystem"
 readme = "README.md"
 license = "BSD-3-Clause"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.10"
 authors = [
     { name = "Spatial-GPU Contributors" }
@@ -82,7 +83,7 @@ secact = [
 # FlashReg's engine, flashregpy.deconv. FlashRegPy is private until FlashReg's release, so it is
 # optional: without it, deconvolution raises an ImportError naming this extra.
 flashreg = [
-    "flashregpy @ git+https://github.com/data2intelligence/FlashRegPy.git@v0.3.0",
+    "flashregpy @ git+https://github.com/data2intelligence/FlashRegPy.git@v0.3.1",
 ]
 io = [
     "pyarrow>=10",  # Visium HD tissue_positions.parquet, read_spatial_parquet
