@@ -62,8 +62,31 @@ def test_a_signature_with_an_older_name_finds_its_gene():
 def test_one_row_equals_the_full_matrix():
     for as_sparse in (False, True):
         a = _adata(GENES, as_sparse)
-        full = _prepare_expression(a, 1e5)
-        for name, symbol in [("IL8", "CXCL8"), ("GMCSF", "CSF2"), ("TNF", "TNF")]:
+        # IL8 has its own row; GCP1 is an older name of CXCL8, whose larger row is used
+        for name, source in [("IL8", 0), ("GCP1", 1), ("GMCSF", 3), ("TNF", 2)]:
+            full = _prepare_expression(a, 1e5, [name])
             row = _expression_row(a, name, 1e5)
-            np.testing.assert_array_equal(row.to_numpy(), full.loc[symbol].to_numpy())
+            np.testing.assert_array_equal(row.to_numpy(), full.loc[name].to_numpy())
+            raw = np.asarray(_adata(GENES).X)[:, source]
+            np.testing.assert_array_equal(_expression_row(a, name).to_numpy(), raw)
     assert _expression_row(_adata(GENES), "ABSENT", 1e5) is None
+
+
+def test_a_name_the_data_has_is_used_as_it_is():
+    """SecAct's table reads CIR1 as UBE2V1 and MPP6 as MPHOSPH6, other genes."""
+    genes = ["UBE2V1", "CIR1", "TNF", "MPP6", "MPHOSPH6", "IFT70A"]
+    a = _adata(genes)
+    expr = _prepare_expression(a, 1e5, genes)
+    assert expr.index.tolist() == genes
+    want = np.log2(a.X / a.X.sum(axis=1, keepdims=True) * 1e5 + 1).T
+    np.testing.assert_allclose(expr.to_numpy(), want, rtol=1e-14)
+    for g in genes:
+        full = _prepare_expression(a, 1e5, [g])
+        row = _expression_row(a, g, 1e5)
+        np.testing.assert_array_equal(row.to_numpy(), full.loc[g].to_numpy())
+        raw = _expression_row(a, g).to_numpy()
+        np.testing.assert_array_equal(raw, a.X[:, genes.index(g)])
+    # CIR1 is the larger row, but UBE2V1 has its own
+    only = _prepare_expression(a, 1e5, ["UBE2V1"])
+    assert "CIR1" not in only.index
+    assert (only.loc["UBE2V1"].rank() == expr.loc["UBE2V1"].rank()).all()

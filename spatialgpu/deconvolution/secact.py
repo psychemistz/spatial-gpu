@@ -29,7 +29,11 @@ from spatialgpu.deconvolution._keys import (
     KEY_SECRETED_PROTEIN_ACTIVITY,
     UNS_SPACET,
 )
-from spatialgpu.deconvolution.gene_symbols import rm_duplicates, transfer_symbol
+from spatialgpu.deconvolution.gene_symbols import (
+    map_to_panel,
+    rm_duplicates,
+    transfer_symbol,
+)
 from spatialgpu.deconvolution.spatial_correlation import cal_weights
 
 if TYPE_CHECKING:
@@ -98,12 +102,14 @@ def _transfer_symbol(genes: list[str]) -> list[str]:
     return transfer_symbol(genes).tolist()
 
 
-def _rm_duplicates(df: pd.DataFrame) -> pd.DataFrame:
+def _rm_duplicates(df: pd.DataFrame, displaced=False) -> pd.DataFrame:
     """One row per gene, in the original order, as SecAct R's rm_duplicates():
-    the row with the highest total, the first on a tie."""
+    the row with the highest total, the first on a tie. ``displaced`` rows
+    (see ``map_to_panel``) are never chosen."""
     if not df.index.duplicated().any():
         return df
-    return df.iloc[rm_duplicates(df.index, row_sums=df.sum(axis=1).to_numpy())]
+    totals = np.where(displaced, -np.inf, df.sum(axis=1).to_numpy())
+    return df.iloc[rm_duplicates(df.index, row_sums=totals)]
 
 
 def _prepare_expression(
@@ -111,18 +117,19 @@ def _prepare_expression(
 ) -> pd.DataFrame:
     """Genes x spots: symbols transferred, duplicates removed, TPM + log2.
 
-    A gene in ``proteins`` (signature names) keeps the spelling used there, so an
+    A gene in ``proteins`` (signature names) keeps the spelling used there: its
+    own row if the data has that name, else the row with its symbol, so an
     older name in the signature (CytoSig's ``GMCSF``) still finds its gene.
     """
     expr = _get_expression_matrix(adata)
-    expr.index = _transfer_symbol(expr.index.tolist())
-    expr = _rm_duplicates(expr)
     proteins = list(proteins)
+    expr.index, displaced = map_to_panel(expr.index, proteins)
+    expr = _rm_duplicates(expr, displaced)
     present = set(proteins)
     spelling = {
         symbol: name
         for name, symbol in zip(proteins, _transfer_symbol(proteins))
-        if symbol not in present
+        if symbol not in present and name not in expr.index
     }
     expr.index = [spelling.get(g, g) for g in expr.index]
     return _normalize_tpm(expr, scale_factor)
@@ -133,19 +140,20 @@ def _expression_row(
 ) -> pd.Series | None:
     """One gene's row of the expression matrix, without densifying it.
 
-    Same values as ``_rm_duplicates`` (and, with ``scale_factor``,
-    ``_normalize_tpm``) applied to ``_get_expression_matrix(adata)``, indexed
-    by spot. Returns None if the gene is absent.
+    Same values as that row of ``_prepare_expression(adata, scale_factor, [gene])``
+    (raw values without ``scale_factor``), indexed by spot. Returns None if the gene is absent.
     """
-    names = np.asarray(_transfer_symbol(adata.var_names.tolist()))
-    hits = np.flatnonzero(names == _transfer_symbol([gene])[0])
+    names, displaced = map_to_panel(adata.var_names, [gene])
+    hits = np.flatnonzero(names == gene)
+    if hits.size == 0:
+        hits = np.flatnonzero(names == _transfer_symbol([gene])[0])
     if hits.size == 0:
         return None
     X = adata.X
     X = X.tocsc() if sparse.issparse(X) else np.asarray(X)
     totals = np.asarray(X.sum(axis=0), dtype=np.float64).ravel()
     kept = np.zeros(len(names), dtype=bool)
-    kept[rm_duplicates(names, row_sums=totals)] = True
+    kept[rm_duplicates(names, row_sums=np.where(displaced, -np.inf, totals))] = True
     row_idx = hits[kept[hits]][0]
     col = X[:, [row_idx]]
     row = np.asarray(col.toarray() if sparse.issparse(col) else col, np.float64)
