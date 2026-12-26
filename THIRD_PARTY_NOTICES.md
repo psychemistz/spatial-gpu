@@ -19,7 +19,8 @@ functions:
 
 The constrained solves run in FlashReg's engine (`flashregpy.spacet_deconv`).
 
-**Data.** Every file under `spatialgpu/data/` is converted from SpaCET's bundled `inst/extdata`:
+**Data.** Every file under `spatialgpu/data/`, except SecAct's alias table below, is converted from
+SpaCET's bundled `inst/extdata`:
 
 - `cancerDict_*` and `cancerDictionary_index.json`, from `cancerDictionary.rda`
 - `combRef_*`, from `combRef_0.5.rda`
@@ -32,6 +33,18 @@ These files remain under SpaCET's licence.
 
 `Ramilowski2015.txt` is the ligand–receptor list from Ramilowski et al., *Nat. Commun.* 6, 7866
 (2015), as distributed with SpaCET.
+
+## SecAct
+
+- **Source:** <https://github.com/data2intelligence/SecAct>
+- **Author:** Beibei Ru
+- **Licence:** GPL-3
+
+**Code.** `spatialgpu/deconvolution/gene_symbols.py` reimplements `transferSymbol` and `rm_duplicates`
+(`R/ifun.R`).
+
+**Data.** `spatialgpu/data/NCBI_20251008_gene_result_alias2symbol.csv.gz` is an unmodified copy of the
+file in SecAct's `inst/extdata`, made from NCBI Gene.
 
 ## MUDAN
 

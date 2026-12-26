@@ -29,6 +29,7 @@ from spatialgpu.deconvolution._keys import (
     KEY_SECRETED_PROTEIN_ACTIVITY,
     UNS_SPACET,
 )
+from spatialgpu.deconvolution.gene_symbols import rm_duplicates, transfer_symbol
 from spatialgpu.deconvolution.spatial_correlation import cal_weights
 
 if TYPE_CHECKING:
@@ -93,31 +94,37 @@ def _normalize_tpm(expr: pd.DataFrame, scale_factor: float = 1e5) -> pd.DataFram
 
 
 def _transfer_symbol(genes: list[str]) -> list[str]:
-    """Placeholder for gene symbol transfer (identity for now).
-
-    The R package uses transferSymbol() to map gene aliases.
-    """
-    return genes
+    """Current NCBI symbols for ``genes``, as SecAct R's transferSymbol()."""
+    return transfer_symbol(genes).tolist()
 
 
 def _rm_duplicates(df: pd.DataFrame) -> pd.DataFrame:
-    """Remove duplicate gene rows, keeping the one with highest total."""
+    """One row per gene, in the original order, as SecAct R's rm_duplicates():
+    the row with the highest total, the first on a tie."""
     if not df.index.duplicated().any():
         return df
-    row_sums = df.sum(axis=1)
-    df = df.copy()
-    df["_total"] = row_sums
-    df = df.sort_values("_total", ascending=False)
-    df = df[~df.index.duplicated(keep="first")]
-    df = df.drop(columns=["_total"])
-    return df
+    return df.iloc[rm_duplicates(df.index, row_sums=df.sum(axis=1).to_numpy())]
 
 
-def _prepare_expression(adata: ad.AnnData, scale_factor: float) -> pd.DataFrame:
-    """Genes x spots: symbols transferred, duplicates removed, TPM + log2."""
+def _prepare_expression(
+    adata: ad.AnnData, scale_factor: float, proteins=()
+) -> pd.DataFrame:
+    """Genes x spots: symbols transferred, duplicates removed, TPM + log2.
+
+    A gene in ``proteins`` (signature names) keeps the spelling used there, so an
+    older name in the signature (CytoSig's ``GMCSF``) still finds its gene.
+    """
     expr = _get_expression_matrix(adata)
     expr.index = _transfer_symbol(expr.index.tolist())
     expr = _rm_duplicates(expr)
+    proteins = list(proteins)
+    present = set(proteins)
+    spelling = {
+        symbol: name
+        for name, symbol in zip(proteins, _transfer_symbol(proteins))
+        if symbol not in present
+    }
+    expr.index = [spelling.get(g, g) for g in expr.index]
     return _normalize_tpm(expr, scale_factor)
 
 
@@ -131,17 +138,14 @@ def _expression_row(
     by spot. Returns None if the gene is absent.
     """
     names = np.asarray(_transfer_symbol(adata.var_names.tolist()))
-    hits = np.flatnonzero(names == gene)
+    hits = np.flatnonzero(names == _transfer_symbol([gene])[0])
     if hits.size == 0:
         return None
     X = adata.X
     X = X.tocsc() if sparse.issparse(X) else np.asarray(X)
     totals = np.asarray(X.sum(axis=0), dtype=np.float64).ravel()
-    # Rows _rm_duplicates keeps: the same sort on the same totals
-    kept = np.ones(len(names), dtype=bool)
-    if pd.Index(names).duplicated().any():
-        order = pd.Series(totals).sort_values(ascending=False).index.to_numpy()
-        kept[order] = ~pd.Index(names[order]).duplicated(keep="first")
+    kept = np.zeros(len(names), dtype=bool)
+    kept[rm_duplicates(names, row_sums=totals)] = True
     row_idx = hits[kept[hits]][0]
     col = X[:, [row_idx]]
     row = np.asarray(col.toarray() if sparse.issparse(col) else col, np.float64)
@@ -361,7 +365,7 @@ def secact_signaling_patterns(
     # Step 1: Filter by Spearman correlation with neighbor-aggregated expression
     logger.info("Step 1. Filtering secreted proteins")
 
-    expr = _prepare_expression(adata, scale_factor)
+    expr = _prepare_expression(adata, scale_factor, act.index)
 
     # Compute spatial weights
     weights = cal_weights(adata, radius=radius, sigma=sigma, diag_as_zero=True)
@@ -1066,7 +1070,7 @@ def secact_spatial_ccc(
     act = act.clip(lower=0)
 
     # Expression
-    expr = _prepare_expression(adata, scale_factor)
+    expr = _prepare_expression(adata, scale_factor, act.index)
 
     # Neighbor graph via KDTree
     logger.info("Step 1. Filtering")
