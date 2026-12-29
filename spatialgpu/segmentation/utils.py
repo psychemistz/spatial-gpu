@@ -115,41 +115,41 @@ def compute_circularity(
     """
     Compute cell circularity (4 * pi * area / perimeter^2).
 
+    The perimeter is skimage's ``regionprops`` estimate (4-connectivity
+    contour length), not a count of boundary pixels: counting pixels
+    undercounts diagonal edges and gave disks values near 1.26. A digital
+    disk now scores just under 1 (about 0.91 at radius 20) and a square
+    about pi/4. Values are clipped to [0, 1]; a cell with zero perimeter
+    (a single pixel) gets 1.0 and an id absent from ``masks`` gets 0.0.
+
     Parameters
     ----------
     masks
         Integer mask array.
     cell_ids
-        Cell IDs to compute circularity for.
+        Cell IDs to compute circularity for (default: all non-zero labels,
+        ascending).
 
     Returns
     -------
     array
-        Circularity values (1.0 = perfect circle).
+        Circularity values, in the order of ``cell_ids``.
     """
+    from skimage.measure import regionprops
+
     if cell_ids is None:
         cell_ids = np.unique(masks)
         cell_ids = cell_ids[cell_ids != 0]
 
-    areas = compute_areas(masks, cell_ids)
+    by_label = {r.label: (r.area, r.perimeter) for r in regionprops(np.asarray(masks))}
+    circularity = np.zeros(len(cell_ids), dtype=float)
+    for i, cid in enumerate(cell_ids):
+        if cid not in by_label:
+            continue
+        area, perimeter = by_label[cid]
+        circularity[i] = 1.0 if perimeter == 0 else 4 * np.pi * area / perimeter**2
 
-    # Compute perimeters
-    perimeters = []
-    boundaries = compute_boundaries(masks)
-
-    for cid in cell_ids:
-        boundary_mask = boundaries & (masks == cid)
-        perimeter = np.sum(boundary_mask)
-        perimeters.append(perimeter)
-
-    perimeters = np.array(perimeters)
-
-    # Circularity
-    with np.errstate(divide="ignore", invalid="ignore"):
-        circularity = 4 * np.pi * areas / (perimeters**2)
-        circularity = np.nan_to_num(circularity, nan=0.0, posinf=1.0, neginf=0.0)
-
-    return circularity
+    return np.clip(circularity, 0.0, 1.0)
 
 
 def merge_tiled_masks(

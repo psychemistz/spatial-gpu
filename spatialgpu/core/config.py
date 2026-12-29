@@ -22,12 +22,16 @@ class GPUConfig:
     memory_limit : float or None
         Maximum GPU memory to use in GB (None = no limit)
     memory_pool : bool
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Use CuPy memory pool for faster allocations
     pinned_memory : bool
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Use pinned (page-locked) memory for faster CPU-GPU transfers
     unified_memory : bool
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Use CUDA unified memory for out-of-core computation
     stream_count : int
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Number of CUDA streams for parallel kernel execution
     chunk_size : int
         Default chunk size for batched operations (number of cells)
@@ -68,16 +72,22 @@ class ComputeConfig:
     Attributes
     ----------
     n_jobs : int
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Number of parallel jobs for CPU computation (-1 = all cores)
     backend : str
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Preferred backend ("auto", "cpu", "cuda")
     precision : str
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Floating point precision ("float32", "float64")
     seed : int or None
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Random seed for reproducibility
     verbose : bool
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Enable verbose output
     progress_bar : bool
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Show progress bars for long operations
     """
 
@@ -97,14 +107,19 @@ class GraphConfig:
     Attributes
     ----------
     default_coord_type : str
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Default coordinate type for spatial operations
     default_n_neighbors : int
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Default number of neighbors for kNN graphs
     default_radius : float or None
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Default radius for radius graphs
     use_kd_tree : bool
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Use KD-tree for CPU neighbor search (faster for low dimensions)
     use_ball_tree : bool
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Use Ball tree for radius queries
     """
 
@@ -123,14 +138,19 @@ class SegmentationConfig:
     Attributes
     ----------
     default_model : str
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Default segmentation model
     gpu_batch_size : int
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Batch size for GPU inference
     tile_size : int
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Tile size for processing large images
     tile_overlap : int
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Overlap between tiles
     min_cell_size : int
+        Reserved: not read by spatial-gpu yet; setting it has no effect.
         Minimum cell size in pixels
     """
 
@@ -150,10 +170,15 @@ class Config:
 
     Examples
     --------
+    Only ``gpu.device_id``, ``gpu.memory_limit`` (both applied by
+    ``GPUConfig.apply()``) and ``gpu.chunk_size`` are read; the other fields
+    are reserved and currently have no effect. Choose the backend with
+    ``sp.set_backend``.
+
     >>> import spatialgpu as sp
-    >>> sp.config.compute.backend = "cuda"
+    >>> sp.set_backend("gpu")
     >>> sp.config.gpu.memory_limit = 8.0  # Limit to 8GB
-    >>> sp.config.compute.precision = "float32"
+    >>> sp.config.gpu.apply()
     """
 
     gpu: GPUConfig = field(default_factory=GPUConfig)
