@@ -91,6 +91,12 @@ io = [
     "geopandas>=0.12",
     "shapely>=2.0",
 ]
+bench = [
+    "synapseclient>=4.0",
+    "matplotlib>=3.5",
+    "seaborn>=0.12",
+    "pyarrow>=10.0",
+]
 all = [
     "spatial-gpu[cuda,visualization,segmentation,secact,io]",
 ]
